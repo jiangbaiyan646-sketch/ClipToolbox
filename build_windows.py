@@ -1,5 +1,6 @@
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,9 @@ shutil.copyfile(get_ffmpeg_exe(), binary)
 args = [sys.executable, "-m", "PyInstaller", "--windowed", "--onefile",
         "--noupx", "--noconfirm", "--log-level", "WARN", "--name", "ClipToolbox",
         "--icon", "assets/app.ico", "--add-binary", f"{binary};."]
+trust_file = Path(ssl.__file__).with_name("codex-rejected-cas.pem")
+if trust_file.is_file():
+    args.extend(["--add-data", f"{trust_file};."])
 for asset in ("app.ico", "app.png", "defaults.json", "lucide"):
     args.extend(["--add-data", f"assets/{asset};assets" + ("/lucide" if asset=="lucide" else "")])
 for module in ("numpy", "tkinter", "matplotlib", "pandas", "IPython", "scipy"):
