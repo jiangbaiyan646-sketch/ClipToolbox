@@ -9,7 +9,7 @@ HIGHEST = "最高画质"
 
 
 def link(raw):
-    m = re.search(r"https?://[A-Za-z0-9./%_?=:+&~-]+", raw)
+    m = re.search(r"https?://[A-Za-z0-9./%_?=:+&~-]+", raw.replace(r"\://", "://"))
     url = m.group().rstrip(".") if m else ""
     host = urlsplit(url).hostname or ""
     if host in ("weibo.com", "www.weibo.com"):

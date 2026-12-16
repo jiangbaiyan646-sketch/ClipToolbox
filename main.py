@@ -503,7 +503,7 @@ class Window(QWidget):
         image = label("")
         image.setPixmap(QPixmap(str(ASSETS/"app.png")).scaledToWidth(100, Qt.SmoothTransformation))
         about.addWidget(image)
-        about.addWidget(label(DEFAULT["app_name"]+"   ·   v0.1.0","brand"))
+        about.addWidget(label(DEFAULT["app_name"]+"   ·   v0.1.1","brand"))
         about.addWidget(label("抖音与微博直播录制  /  实时切片","muted"))
         about.addWidget(button("Lucide 图标许可",lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(ASSETS/"lucide/LICENSE")))))
         about.addStretch()
@@ -884,7 +884,16 @@ if __name__=="__main__":
     app = QApplication(sys.argv)
     app.setApplicationName(DEFAULT["app_name"])
     app.setStyle("Fusion")
-    window = Window(Path(QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation))/"settings.json")
+    if "--check" in sys.argv:
+        import ssl
+        import tempfile
+        ssl.create_default_context()
+        sandbox = tempfile.TemporaryDirectory()
+        config = Path(sandbox.name)/"settings.json"
+        config.write_text(json.dumps({"folder":sandbox.name}), encoding="utf8")
+    else:
+        config = Path(QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation))/"settings.json"
+    window = Window(config)
     app.styleHints().colorSchemeChanged.connect(lambda *_:window.theme())
     window.show()
     if "--check" in sys.argv:
@@ -892,5 +901,12 @@ if __name__=="__main__":
             import subprocess
             subprocess.run([str(ROOT / "ffmpeg.exe"), "-version"], check=True,
                            capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        if "--test-live" in sys.argv:
+            from smoke_live import verify
+            try:
+                verify(app,window,sys.argv[sys.argv.index("--test-live")+1])
+            except Exception:
+                window.quit_all()
+                sys.exit(1)
         QTimer.singleShot(500, window.quit_all)
     sys.exit(app.exec())
