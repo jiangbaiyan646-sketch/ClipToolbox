@@ -26,11 +26,13 @@ from PySide6.QtWidgets import (
     QFileDialog, QColorDialog, QInputDialog, QMessageBox, QSlider, QGraphicsBlurEffect
 )
 from core import DouyinResolver, WeiboResolver, format_seconds
+from pocket_view import PocketView
+from replays import HistoryDialog
 
 ASSETS = ROOT / "assets"
 DEFAULT = json.loads((ASSETS / "defaults.json").read_text("utf8"))
-PAGES = ["快速录制", "直播间管理", "录制记录", "切片管理", "个性化", "设置", "关于"]
-ICONS = ["zap", "radio", "history", "library", "palette", "settings", "info"]
+PAGES = ["快速录制", "直播间管理", "录制记录", "切片管理", "个性化", "设置", "关于", "口袋48"]
+ICONS = ["zap", "radio", "history", "library", "palette", "settings", "info", "monitor"]
 
 
 def box(parent=None, horizontal=False, margin=0, gap=12):
@@ -141,7 +143,7 @@ class Window(QWidget):
         self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
         line(main, self.notice, None, button("打开目录", self.open_folder,"folder-open","flat"))
         self.views = {}
-        for i in [1,0,2,3,4,5,6]:
+        for i in [1,0,7,2,3,4,5,6]:
             name = PAGES[i]
             if i == 4:
                 nav.addStretch()
@@ -153,6 +155,8 @@ class Window(QWidget):
             self.stack.insertWidget(i,page)
             self.views[i] = box(page, gap=16)
         self.build_home()
+        self.pocket = PocketView(self,self.views[7],line,label,button)
+        self.history = HistoryDialog(self,box,line,label,button)
         self.build_lists()
         self.build_preferences()
         self.theme()
@@ -180,7 +184,7 @@ class Window(QWidget):
         for b in (self.paste,self.star):
             b.setFixedWidth(46)
         self.inputs = (self.url,self.paste,self.star,self.resolve_btn)
-        self.back = button("返回直播间管理",lambda:self.go(1),"radio","flat")
+        self.back = button("返回直播间管理",lambda:self.go(self.detail_origin),"radio","flat")
         self.room_status = label("","sub")
         self.selected = label("","sub")
         line(v,self.back,self.room_status,None)
@@ -278,13 +282,17 @@ class Window(QWidget):
             self.table.setCellWidget(r,4,cell)
         self.update_rows()
 
+    def all_jobs(self):
+        return [self.quick,*self.jobs.values(),*self.pocket.temporary.values()]
+
     def update_rows(self):
-        count = sum(j.rec.is_recording for j in self.jobs.values())
-        waiting = sum(j.state in ("等待开播","检测中","重连中") for j in self.jobs.values())
+        count = sum(j.recording for j in self.jobs.values())
+        waiting = sum(j.busy and not j.recording and j.state!="保存中" for j in self.jobs.values())
         self.summary.setText(f"已收藏  {len(self.jobs)}      录制中  {count}      等待与检测  {waiting}")
-        self.badge.setText(f"{count+int(self.quick.rec.is_recording)} 个录制中" if count or self.quick.rec.is_recording else "待机中")
+        total = sum(j.recording for j in self.all_jobs())
+        self.badge.setText(f"{total} 个录制中" if total else "待机中")
         for r,j in enumerate(self.jobs.values()):
-            active = j.rec.is_recording
+            active = j.recording
             for c,t in enumerate([j.state,j.rec.candidate.quality if active else j.opts.get("quality",HIGHEST),
                                   format_seconds(j.rec.elapsed()) if active else "--:--:--"],1):
                 self.table.item(r,c).setText(t)
@@ -300,15 +308,26 @@ class Window(QWidget):
 
     def menu(self,j):
         menu = QMenu(self)
-        edit = menu.addAction("编辑与录制设置")
+        detail = menu.addAction("查看录制详情")
+        history = menu.addAction("历史直播")
+        history.setVisible(j.platform=="口袋48")
+        edit = menu.addAction("直播间设置")
         folder = menu.addAction("打开直播间目录")
         copy = menu.addAction("复制链接")
-        remove = menu.addAction("移除收藏")
-        edit.setEnabled(not j.busy)
-        remove.setEnabled(not j.busy)
+        pocket = j.platform=="口袋48"
+        copy.setVisible(not pocket)
+        menu.addSeparator()
+        remove = menu.addAction("取消关注" if pocket else "移除收藏")
+        remove.setEnabled(pocket or not j.busy)
         action = menu.exec(j.action.mapToGlobal(j.action.rect().bottomRight()))
-        if action==edit:
+        if action==detail:
+            self.detail(j)
+        elif action==history:
+            self.history.open_member(j.url.split(":")[1],j.name)
+        elif action==edit:
             self.edit(j)
+        elif action==remove and pocket:
+            self.pocket.unfollow(j)
         elif action==folder:
             self.open_folder(self.folder/j.title)
         elif action==copy:
@@ -339,7 +358,19 @@ class Window(QWidget):
             pref.setCurrentText(opts.get("quality",HIGHEST))
         url.textChanged.connect(detect)
         detect()
-        for title,field in [("直播间名称",name),("直播间链接",url),("平台",platform),("优先画质",pref)]:
+        pocket = j and j.platform=="口袋48"
+        fields = [("直播间名称",name)]
+        if pocket:
+            member = next((m for m in self.pocket.members if m.key==j.url),None)
+            room = (member.room if member else opts.get("liveRoomId")) or "未提供"
+            fields.extend([("平台",label(j.platform)),("成员 ID",label(j.url.split(":")[1])),
+                           ("直播间 ID",label(str(room))),("画质",label("默认可用画质"))])
+        else:
+            fields.extend([("直播间链接",url),("平台",platform),("优先画质",pref)])
+        if j and j.busy:
+            name.setReadOnly(True)
+            url.setReadOnly(True)
+        for title,field in fields:
             line(v,label(title),field).setStretch(1,1)
         auto = QCheckBox("程序运行时自动检测开播并录制")
         retry = QCheckBox("意外断流后自动重连")
@@ -351,14 +382,27 @@ class Window(QWidget):
         v.addWidget(error)
         line(v,None,button("取消",d.reject),button("保存",d.accept,"check","primary"))
         while d.exec():
-            u,p = link(url.text())
+            u,p = (j.url,j.platform) if pocket else link(url.text())
             n = clean(name.text())
             if not p or not n:
-                error.setText("请填写名称和抖音或微博直播间链接")
+                error.setText("请填写名称" if pocket else "请填写名称和抖音或微博直播间链接")
                 continue
             if any(x is not j and (x.url==u or x.title.casefold()==f"{n}（{p}）".casefold()) for x in self.jobs.values()):
                 error.setText("链接或同平台名称重复，请修改")
                 continue
+            if j and u==j.url:
+                was_auto = j.opts.get("auto",False)
+                j.name = n
+                j.opts.update(name=n,quality=HIGHEST if pocket else pref.currentText(),
+                              auto=auto.isChecked(),retry=retry.isChecked())
+                if was_auto and not auto.isChecked() and j.state in ("等待开播","连接失败"):
+                    j.stop()
+                elif auto.isChecked() and not j.busy:
+                    self.switch(j)
+                self.save()
+                self.rows()
+                self.status("已保存 "+j.title)
+                break
             if j:
                 del self.rooms[j.url]
                 del self.jobs[j.url]
@@ -433,6 +477,8 @@ class Window(QWidget):
             paths = [] if not j.session else (j.session.parent.parent/kind).glob(j.session.stem.split("_完整")[0]+"_切片*.mp4")
         else:
             paths = list(self.folder.glob("*/*/"+kind+"/*"))
+            if i==2:
+                paths.extend(self.folder.glob("*/*/直播回放/*.mp4"))
             paths.extend(p for p in self.folder.glob("*_live_*") if ("_clip_" in p.stem)==(i==3))
         entries = []
         for p in paths:
@@ -503,7 +549,7 @@ class Window(QWidget):
         image = label("")
         image.setPixmap(QPixmap(str(ASSETS/"app.png")).scaledToWidth(100, Qt.SmoothTransformation))
         about.addWidget(image)
-        about.addWidget(label(DEFAULT["app_name"]+"   ·   v0.1.1","brand"))
+        about.addWidget(label(DEFAULT["app_name"]+"   ·   v0.2.7 测试版","brand"))
         about.addWidget(label("抖音与微博直播录制  /  实时切片","muted"))
         about.addWidget(button("Lucide 图标许可",lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(ASSETS/"lucide/LICENSE")))))
         about.addStretch()
@@ -521,8 +567,8 @@ class Window(QWidget):
         return shutil.which(name)
 
     def choose(self,key):
-        if any(j.busy for j in [self.quick,*self.jobs.values()]):
-            return self.status("录制停止后可以更改路径")
+        if self.history.queue or any(j.busy for j in self.all_jobs()):
+            return self.status("录制和下载停止后可以更改路径")
         chosen = QFileDialog.getExistingDirectory(self,"选择文件夹")
         if not chosen:
             return
@@ -636,9 +682,18 @@ class Window(QWidget):
         QPushButton#stop {{background:#ff939b;color:#221214}}
         QPushButton:focus,QLineEdit:focus,QComboBox:focus {{border:1px solid {a}}}
         QComboBox QAbstractItemView,QDialog,QMessageBox,QToolTip {{background:{side};color:{fg};selection-background-color:{hover}}}
+        QDateEdit {{background:{field};border:1px solid {edge};border-radius:6px;min-height:40px;padding-left:9px}}
+        QDateEdit::drop-down {{background:#cdecfe;width:24px}}
+        QDateEdit::down-arrow {{image:url("{(ASSETS/'lucide'/'clock-3.svg').as_posix()}");width:16px;height:16px}}
+        QCalendarWidget QWidget {{background:{side};color:{fg}}}
+        QCalendarWidget QAbstractItemView {{selection-background-color:{a};selection-color:{ink}}}
         QListWidget::item {{padding:12px;border-bottom:1px solid {edge}}}
         QListWidget::item:selected {{background:{hover};color:{fg}}}
         QListWidget::item:disabled {{color:{muted}}}
+        QCheckBox {{spacing:9px;min-height:26px}}
+        QCheckBox::indicator {{width:18px;height:18px;border-radius:4px;border:2px solid {muted};background:{deck}}}
+        QCheckBox::indicator:hover {{border-color:{fg}}}
+        QCheckBox::indicator:checked {{background:{a};border-color:{muted};image:url("{(ASSETS/'lucide'/'check.svg').as_posix()}")}}
         QSlider::groove:horizontal {{height:5px;background:{edge}}}
         QSlider::sub-page:horizontal {{background:{a}}}
         QSlider::handle:horizontal {{background:{a};width:16px;margin:-6px 0;border-radius:8px;border:1px solid {muted}}}
@@ -654,7 +709,12 @@ class Window(QWidget):
                 b.setIcon(icon(sym,"#221214" if b.objectName()=="stop" else color))
 
     def go(self,i,job=None):
+        if job:
+            self.detail_origin = 7 if self.stack.currentIndex()==7 else 1
+            self.back.setText("返回口袋48" if self.detail_origin==7 else "返回直播间管理")
         self.stack.setCurrentIndex(i)
+        if i==7:
+            self.pocket.select(self.pocket.mode)
         if i==0:
             self.current = job or self.quick
             for w in self.inputs:
@@ -669,7 +729,7 @@ class Window(QWidget):
         self.heading.setText(self.heading.fontMetrics().elidedText(title,Qt.ElideMiddle,max(350,self.width()-490)))
         self.heading.setToolTip(title)
         for n,b in enumerate(self.nav):
-            b.setChecked(n==(1 if job else i))
+            b.setChecked(n==(self.detail_origin if job else i))
         self.tint()
         self.refresh()
 
@@ -722,6 +782,9 @@ class Window(QWidget):
         if j.state=="保存中":
             return
         if j.busy:
+            if j.platform=="口袋48" and j.state=="等待开播" and j.opts.get("auto"):
+                j.opts["auto"] = False
+                self.save()
             j.stop()
             self.status(j.title+" 已请求停止")
         elif not self.ffmpeg():
@@ -734,9 +797,15 @@ class Window(QWidget):
             j.name = "快速录制"
             j.begin(self.folder,[self.streams[idx]])
             self.refresh()
+        elif self.pocket.temporary.get(j.url) is j:
+            j.retries = 0
+            j.probe(j.show.live)
         else:
             j.retries = 0
             j.blocked = False
+            if j.platform=="口袋48":
+                j.next_check = self.pocket.next_poll = 0
+                j.suppressed = None
             j.probe()
         self.update_rows()
         self.show_controls()
@@ -788,6 +857,12 @@ class Window(QWidget):
     def tick(self):
         while not self.events.empty():
             j,k,v = self.events.get_nowait()
+            if j is self.history:
+                self.history.receive(k,v)
+                continue
+            if j is self.pocket:
+                self.pocket.receive(k,v)
+                continue
             if k=="result":
                 version,streams,error = v
                 if version!=self.version:
@@ -797,14 +872,22 @@ class Window(QWidget):
                 self.quality.setCurrentIndex(0)
                 self.resolve_btn.setText("解析直播源")
                 self.status(error or f"解析成功，找到 {len(streams)} 个直播源")
+            elif k=="anchor":
+                token,identity = v
+                if token==j.version and self.jobs.get(j.url) is j:
+                    j.opts["anchor"] = identity
+                    self.save()
             elif k=="probe":
                 token,streams,error = v
-                if token!=j.version or self.jobs.get(j.url) is not j:
+                temporary = self.pocket.temporary.get(j.url) is j
+                if token!=j.version or (not temporary and self.jobs.get(j.url) is not j):
                     continue
                 if streams:
                     j.begin(self.folder,streams)
                     self.refresh()
-                elif j.retries and not j.opts.get("auto"):
+                elif j.platform=="口袋48" and j.retries:
+                    j.retry_pocket(error)
+                elif temporary or (j.retries and not j.opts.get("auto")):
                     j.state = "已结束"
                     self.status(j.title+" "+error)
                 else:
@@ -815,11 +898,20 @@ class Window(QWidget):
                 self.refresh()
             else:
                 self.status(j.title+" "+v)
-        for j in [self.quick,*self.jobs.values()]:
+        self.pocket.poll()
+        for j in self.all_jobs():
             old = j.state
+            temporary = self.pocket.temporary.get(j.url) is j
             j.advance()
+            if temporary and not j.busy and not (self.stack.currentIndex()==0 and self.current is j):
+                del self.pocket.temporary[j.url]
             if j.state!=old:
                 self.refresh()
+        if self.stack.currentIndex()==7:
+            states = tuple((j.url,j.state) for j in self.all_jobs() if j.platform=="口袋48")
+            if states!=getattr(self,"pocket_states",None):
+                self.pocket_states = states
+                self.pocket.draw()
         self.update_rows()
         self.show_controls()
 
@@ -849,7 +941,7 @@ class Window(QWidget):
         if mode==0 or (mode==1 and not tray_ok):
             dlg = QMessageBox(self)
             dlg.setWindowTitle("关闭切片工具箱")
-            dlg.setText("关闭窗口后如何处理录制和开播检测？" if tray_ok else "系统托盘不可用，停止所有任务并退出？")
+            dlg.setText("关闭窗口后如何处理录制、下载和开播检测？" if tray_ok else "系统托盘不可用，停止所有任务并退出？")
             check = QCheckBox("记住我的选择")
             dlg.setCheckBox(check)
             hide = dlg.addButton("最小化到托盘",QMessageBox.AcceptRole) if tray_ok else None
@@ -872,8 +964,10 @@ class Window(QWidget):
             event.ignore()
             return
         self.timer.stop()
+        self.history.reject()
+        self.history.cancel_downloads()
         self.tray.hide()
-        for j in [self.quick,*self.jobs.values()]:
+        for j in self.all_jobs():
             if j.busy and j.state!="保存中":
                 j.stop()
         event.accept()
@@ -897,6 +991,10 @@ if __name__=="__main__":
     app.styleHints().colorSchemeChanged.connect(lambda *_:window.theme())
     window.show()
     if "--check" in sys.argv:
+        from playback import load_backend, QMediaPlayer
+        load_backend()
+        if not QMediaPlayer().isAvailable():
+            sys.exit(2)
         if getattr(sys, "frozen", False):
             import subprocess
             subprocess.run([str(ROOT / "ffmpeg.exe"), "-version"], check=True,

@@ -31,8 +31,16 @@ class StreamCandidate:
     label: str
 
 
+class Offline(RuntimeError):
+    pass
+
+
 class DouyinResolver:
-    def resolve(self, share_url: str) -> tuple[str, list[StreamCandidate]]:
+    def __init__(self, identity=None):
+        self.identity = identity
+
+    @staticmethod
+    def _page(share_url):
         req = request.Request(
             share_url,
             headers={
@@ -47,7 +55,59 @@ class DouyinResolver:
             charset = resp.headers.get_content_charset() or "utf-8"
             text = raw.decode(charset, errors="ignore")
 
-        candidates = self._extract_streams(text)
+        return final_url,text
+
+    @staticmethod
+    def _room(text, key):
+        # Douyin embeds the room JSON inside a second, escaped JSON string.
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"self\.__\w+\.push\(",text):
+            try:
+                chunk = decoder.raw_decode(text,match.end())[0][1]
+            except (ValueError,TypeError,KeyError,IndexError):
+                continue
+            if not isinstance(chunk,str):
+                continue
+            for field in re.finditer(r'"'+key+r'"\s*:\s*',chunk):
+                try:
+                    obj = decoder.raw_decode(chunk,field.end())[0]
+                except ValueError:
+                    continue
+                if isinstance(obj,dict) and obj and (obj.get("room") if key=="roomInfo" else obj.get("owner")):
+                    return obj
+        raise RuntimeError("无法确认抖音直播间状态，请检查链接或稍后重试")
+
+    def resolve(self, share_url: str) -> tuple[str, list[StreamCandidate]]:
+        if not self.identity:
+            final_url,text = self._page(share_url)
+            if urlsplit(final_url).hostname!="live.douyin.com":
+                room = self._room(text,"room")
+                rid = str(room["owner"].get("webRid",""))
+                uid = str(room["owner"].get("idStr") or room.get("ownerUserId",""))
+                if rid.isdecimal() and uid.isdecimal():
+                    self.identity = [rid,uid]
+                else:
+                    return self._streams(final_url,room)
+        if self.identity:
+            rid,uid = self.identity
+            if not re.fullmatch("[0-9]+",rid):
+                raise RuntimeError("直播间编号无效")
+            final_url,text = self._page("https://live.douyin.com/"+rid)
+        info = self._room(text,"roomInfo")
+        current = [str(info.get("web_rid","")),str((info.get("anchor") or {}).get("id_str",""))]
+        if self.identity and current!=self.identity:
+            raise RuntimeError("无法核对主播身份，已暂停录制，请检查链接")
+        if all(v.isdecimal() for v in current):
+            self.identity = current
+        return self._streams(final_url,info["room"],info.get("web_stream_url"))
+
+    def _streams(self,final_url,room,web_stream=None):
+        if str(room.get("status"))=="4":
+            raise Offline("抖音直播间未开播")
+        if str(room.get("status"))!="2":
+            raise RuntimeError("无法确认抖音开播状态")
+        sources = [web_stream,room.get("stream_url"),room.get("streamUrl")]
+        candidates = self._extract_streams(json.dumps(sources,ensure_ascii=False).replace('\\"','"'))
         if not candidates:
             raise RuntimeError("没有在页面里找到可录制的 flv/m3u8 地址，可能直播已结束或页面风控变了。")
         return final_url, candidates
@@ -124,7 +184,7 @@ class WeiboResolver:
             raise RuntimeError(payload.get("msg") or "微博直播信息获取失败。")
         info = payload.get("data") or {}
         if str(info.get("status")) != "1" or str(info.get("play_switch")) != "1":
-            raise RuntimeError("这个微博直播间目前未开播，或直播不可观看。")
+            raise Offline("这个微博直播间目前未开播，或直播不可观看。")
         candidates = []
         seen = set()
         for key in ("live_origin_flv_url", "live_origin_hls_url"):
@@ -218,6 +278,9 @@ class Recorder:
                 "-c",
                 "copy",
             ]
+            if platform == "pocket":
+                # The original Pocket recorder uses direct input. RTMP rejects HTTP options.
+                del cmd[cmd.index("-user_agent"):cmd.index("-i")]
             if stream.media_type == "m3u8":
                 cmd.extend(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000"])
             cmd.append(str(self.output_file))
@@ -232,8 +295,8 @@ class Recorder:
                 errors="ignore",
             )
 
-        threading.Thread(target=self._watch_ffmpeg, args=(self.proc,), daemon=True).start()
-        self.on_event("status", f"开始录制：{self.output_file.name}")
+        threading.Thread(target=self._watch_ffmpeg, args=(self.proc,self.output_file), daemon=True).start()
+        self.on_event("status", "正在连接直播源…" if platform!="pocket" else f"开始录制：{self.output_file.name}")
 
     def stop(self) -> None:
         with self._lock:
@@ -322,7 +385,7 @@ class Recorder:
         except OSError as exc:
             self.on_event("error", str(exc))
 
-    def _watch_ffmpeg(self, proc) -> None:
+    def _watch_ffmpeg(self, proc, output) -> None:
         if not proc or not proc.stderr:
             return
         last_line = ""
@@ -338,6 +401,11 @@ class Recorder:
             if "time=" in line or "frame=" in line:
                 self.on_event("ffmpeg", line)
         code = proc.wait()
+        try:
+            if output.stat().st_size==0:
+                output.unlink()
+        except OSError:
+            pass
         if code != 0:
             self.on_event("error", f"ffmpeg 已退出，代码 {code}。最后信息：{last_line[:180]}")
 
