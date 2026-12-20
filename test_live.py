@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import main
 from core import DouyinResolver, Offline, StreamCandidate
-from tasks import Job
+from tasks import Job, link
 
 
 def page(key, data):
@@ -15,6 +15,33 @@ def page(key, data):
 
 
 class LiveTest(TestCase):
+    def test_links(self):
+        target = ("https://live.douyin.com/615189692839","抖音")
+        for raw in ("615189692839",target[0]+"/?foo=1",
+                    r"https://www.douyin.com/jingxuan/search/%E9?aid=a\&live_web_rid=615189692839\&type=general"):
+            self.assertEqual(link(raw),target)
+        self.assertEqual(link(r"【陈泽】正在直播 https\://v.douyin.com/abc/ 2@4.com")[0],
+                         "https://v.douyin.com/abc/")
+        self.assertFalse(link("7720627957613693705")[1])
+        job = Job("https://v.douyin.com/abc/",dict(name="test",anchor=["615189692839","123"]),Queue(),None)
+        self.assertEqual(job.room_url,target[0])
+
+    def test_failover(self):
+        j = Job("https://live.douyin.com/123",dict(name="test"),Queue(),None)
+        j.rec = Mock(is_recording=False,written=0,output_file=Path("test.flv"))
+        streams = [StreamCandidate("https://"+host+"/live.flv?a=1","flv","HD","HD") for host in ("a","b")]
+        j.begin(Path("."),streams)
+        j.advance()
+        self.assertEqual(j.state,"重连中")
+        streams[0].url = "https://a/live.flv?a=2"
+        j.begin(Path("."),streams)
+        self.assertIs(j.rec.start.call_args.args[0],streams[1])
+        j.rec.is_recording = True
+        j.rec.written = 1
+        j.advance()
+        self.assertTrue(j.recording)
+        self.assertFalse(j.failed_routes)
+
     def test_follow_anchor_across_sessions(self):
         old = dict(status=4,owner=dict(webRid="123",idStr="9871"),ownerUserId=9870,
                    streamUrl={"url":"https://example.org/stale.flv"})

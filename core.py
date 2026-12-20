@@ -1,4 +1,5 @@
 import html
+import storage
 import json
 import os
 
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from urllib import request
 from urllib.parse import quote, urlsplit
+from naming import recording_path, start_time
 
 
 
@@ -29,6 +31,8 @@ class StreamCandidate:
     media_type: str
     quality: str
     label: str
+    broadcast_id: str = ""
+    started: datetime | None = None
 
 
 class Offline(RuntimeError):
@@ -110,6 +114,9 @@ class DouyinResolver:
         candidates = self._extract_streams(json.dumps(sources,ensure_ascii=False).replace('\\"','"'))
         if not candidates:
             raise RuntimeError("没有在页面里找到可录制的 flv/m3u8 地址，可能直播已结束或页面风控变了。")
+        for stream in candidates:
+            stream.broadcast_id = str(room.get("id_str") or room.get("idStr") or room.get("id") or room.get("room_id") or "")
+            stream.started = start_time(room)
         return final_url, candidates
 
     def _extract_streams(self, page_text: str) -> list[StreamCandidate]:
@@ -213,6 +220,9 @@ class WeiboResolver:
         if not candidates:
             raise RuntimeError("微博接口没有返回可录制的直播流，可能直播刚结束或接口已变化。")
         candidates.sort(key=lambda item: (-int(item.quality[:-1]) if item.quality.endswith("p") else 0, item.media_type != "flv"))
+        for stream in candidates:
+            stream.broadcast_id = str(info.get("live_id") or live_id)
+            stream.started = start_time(info)
         return page_url, candidates
 
     @staticmethod
@@ -236,13 +246,14 @@ class Recorder:
         self.candidate: StreamCandidate | None = None
         self.segment_start = 0.0
         self.segment_count = 0
+        self.broadcast = None
         self._lock = threading.Lock()
 
     @property
     def is_recording(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, stream: StreamCandidate, output_dir: Path, platform: str) -> None:
+    def start(self, stream: StreamCandidate, output_dir: Path, platform: str, *, reconnect=False) -> None:
         ffmpeg_path = self.get_ffmpeg_path()
         if not ffmpeg_path:
             raise RuntimeError("没有找到 ffmpeg。请点击“选择 ffmpeg 文件夹”，选择 ffmpeg.exe 所在文件夹。")
@@ -251,12 +262,8 @@ class Recorder:
             if self.is_recording:
                 raise RuntimeError("已经在录制中。")
 
-            now = datetime.now()
-            output_dir = output_dir / now.strftime("%Y-%m-%d") / "完整录播"
-            output_dir.mkdir(parents=True, exist_ok=True)
-            stamp = now.strftime("%H-%M-%S_%f")
-            ext = ".flv" if stream.media_type == "flv" else ".mp4"
-            self.output_file = output_dir / f"{stamp}_完整录播{ext}"
+            self.broadcast,self.output_file = recording_path(
+                output_dir,stream,platform,self.broadcast if reconnect else None)
             self.candidate = stream
             self.written = 0.0
             self.segment_start = 0.0
@@ -295,7 +302,7 @@ class Recorder:
                 errors="ignore",
             )
 
-        threading.Thread(target=self._watch_ffmpeg, args=(self.proc,self.output_file), daemon=True).start()
+        threading.Thread(target=self._watch_ffmpeg, args=(self.proc,self.output_file), daemon=False).start()
         self.on_event("status", "正在连接直播源…" if platform!="pocket" else f"开始录制：{self.output_file.name}")
 
     def stop(self) -> None:
@@ -326,8 +333,8 @@ class Recorder:
         duration = max(0.0, end_time - start)
         if duration < 1:
             raise RuntimeError("这一段还太短，至少录 1 秒以上再切。")
-        self.segment_start = end_time
         self._cut_async(start, duration, "segment")
+        self.segment_start = end_time
 
     def cut_recent(self, seconds: int) -> None:
         if not self.is_recording:
@@ -340,12 +347,12 @@ class Recorder:
         self._cut_async(start, duration, f"last_{int(duration)}s")
 
     def _cut_async(self, start: float, duration: float, tag: str) -> None:
-        self.segment_count += 1
-        index = self.segment_count
-        threading.Thread(target=self._cut_worker, args=(self.output_file, index, start, duration, tag), daemon=False).start()
+        index,out_file = self.broadcast.next_clip()
+        self.segment_count = index
+        threading.Thread(target=self._cut_worker, args=(self.output_file, index, start, duration, out_file), daemon=False).start()
         self.on_event("status", f"正在导出切片 #{index}，时长 {duration:.1f} 秒...")
 
-    def _cut_worker(self, source, index: int, start: float, duration: float, tag: str) -> None:
+    def _cut_worker(self, source, index: int, start: float, duration: float, out_file: Path) -> None:
         ffmpeg_path = self.get_ffmpeg_path()
         if not ffmpeg_path:
             self.on_event("error", "没有找到 ffmpeg，无法导出切片。")
@@ -354,8 +361,7 @@ class Recorder:
         time.sleep(1.0)
         if not source:
             return
-        folder = source.parent.parent / "实时切片"
-        out_file = folder / f"{source.stem.split('_完整录播')[0]}_切片{index:03d}.mp4"
+        folder = out_file.parent
         temp = out_file.with_suffix(".part.mp4")
         cmd = [
             str(ffmpeg_path),
@@ -378,6 +384,7 @@ class Recorder:
             ret = subprocess.run(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if ret.returncode == 0 and temp.stat().st_size > 1024:
                 temp.rename(out_file)
+                storage.track(out_file)
                 self.on_event("clip", out_file)
                 return
             temp.unlink(missing_ok=True)
@@ -400,10 +407,13 @@ class Recorder:
                     self.written = max(self.written, int(value)/1_000_000)
             if "time=" in line or "frame=" in line:
                 self.on_event("ffmpeg", line)
+        proc.stderr.close()
         code = proc.wait()
         try:
             if output.stat().st_size==0:
                 output.unlink()
+            else:
+                storage.track(output)
         except OSError:
             pass
         if code != 0:

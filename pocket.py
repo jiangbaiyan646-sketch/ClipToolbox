@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
 from core import USER_AGENT, StreamCandidate
+from naming import CHINA
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ def listing():
             continue
         shows.append(Show(uid, user.get("nickname") or user.get("starName") or uid,
                           lid, item.get("title") or "未命名",
-                          datetime.fromtimestamp(int(item.get("ctime") or 0)/1000),
+                          datetime.fromtimestamp(int(item.get("ctime") or 0)/1000,CHINA),
                           str(item.get("duration") or "")))
     return shows
 

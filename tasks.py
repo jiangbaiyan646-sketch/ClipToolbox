@@ -1,7 +1,7 @@
 import re
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 from core import Recorder, DouyinResolver, WeiboResolver, Offline
 import pocket
@@ -10,12 +10,19 @@ HIGHEST = "最高画质"
 
 
 def link(raw):
-    m = re.search(r"https?://[A-Za-z0-9./%_?=:+&~-]+", raw.replace(r"\://", "://"))
+    raw = raw.strip().replace(r"\://", "://").replace(r"\&", "&")
+    if re.fullmatch(r"[0-9]{1,18}", raw):
+        return "https://live.douyin.com/"+raw, "抖音"
+    m = re.search(r"https?://[A-Za-z0-9./%_?=:+&~-]+", raw)
     url = m.group().rstrip(".") if m else ""
     host = urlsplit(url).hostname or ""
     if host in ("weibo.com", "www.weibo.com"):
         return url.replace("/wblive/m/", "/wblive/p/"), "微博"
     if host == "douyin.com" or host.endswith(".douyin.com"):
+        parts = urlsplit(url)
+        rid = parts.path.strip("/") if host=="live.douyin.com" else parse_qs(parts.query).get("live_web_rid",[""])[0]
+        if re.fullmatch(r"[0-9]{1,18}",rid):
+            return "https://live.douyin.com/"+rid, "抖音"
         return url, "抖音"
     return url, ""
 
@@ -45,6 +52,25 @@ class Job:
         self.last_written = 0
         self.suppressed = None
         self.quick = not url
+        self.failed_routes = set()
+        self.has_backup = False
+        self.rechecking = False
+
+    @property
+    def show_details(self):
+        return self.state in ("录制中","重连中","切换中","重新检测中") or (
+            self.state in ("检测中","连接中") and self.rechecking)
+
+    @property
+    def identity_locked(self):
+        return self.show_details or self.state in ("连接中","保存中") or self.rec.is_recording
+
+    @property
+    def room_url(self):
+        anchor = self.opts.get("anchor")
+        if self.platform=="抖音" and anchor and re.fullmatch("[0-9]+",str(anchor[0])):
+            return "https://live.douyin.com/"+str(anchor[0])
+        return link(self.url)[0] if self.platform=="抖音" else self.url
 
     @property
     def recording(self):
@@ -63,6 +89,7 @@ class Job:
             self.events.put((self, kind, data))
 
     def probe(self, live_id=None):
+        self.rechecking = self.state in ("重连中","重新检测中")
         self.version += 1
         token = self.version
         attempt = self.retries
@@ -81,7 +108,7 @@ class Job:
                     self.post("probe",(token,[pocket.source(live_id,attempt)],""))
                     return
                 resolver = WeiboResolver() if self.platform=="微博" else DouyinResolver(self.opts.get("anchor"))
-                streams = resolver.resolve(self.url)[1]
+                streams = resolver.resolve(self.room_url)[1]
                 self.post("probe",(token,streams,""))
             except Exception as exc:
                 message = str(exc) if isinstance(exc,Offline) or live_id else "检测失败："+str(exc)
@@ -99,12 +126,25 @@ class Job:
 
     def begin(self, folder, streams):
         preferred = self.opts.get("quality", HIGHEST)
-        stream = next((s for s in streams if s.quality==preferred),streams[0])
+        choices = sorted(streams,key=lambda s:s.quality!=preferred)
+        if self.platform=="抖音" and not self.quick:
+            available = [s for s in choices if s.url.split("?")[0] not in self.failed_routes]
+            if available:
+                choices = available
+            else:
+                self.failed_routes.clear()
+            self.has_backup = len({s.url.split("?")[0] for s in choices}) > 1
+        stream = choices[0]
         if preferred not in (HIGHEST, stream.quality):
             self.post("status",f"{preferred} 不可用，已选 {stream.quality}")
         try:
             platform = {"微博":"weibo", "口袋48":"pocket"}.get(self.platform,"douyin")
-            self.rec.start(stream,folder/self.title,platform)
+            if self.platform=="口袋48" and self.live_id:
+                stream.broadcast_id = str(self.live_id)
+                show = getattr(self,"show",None)
+                if show and show.live==self.live_id and show.start.year>=2010:
+                    stream.started = show.start
+            self.rec.start(stream,folder/self.title,platform,reconnect=self.rechecking or bool(self.failed_routes))
         except Exception as exc:
             self.state = "失败"
             self.error = str(exc)
@@ -168,6 +208,7 @@ class Job:
             return
         if self.state in ("连接中","录制中") and self.rec.is_recording:
             if self.rec.written>self.last_written:
+                self.failed_routes.clear()
                 self.last_written = self.rec.written
                 self.last_progress = time.monotonic()
                 if self.rec.written>30:
@@ -185,8 +226,15 @@ class Job:
                 self.state = "失败"
                 self.post("status","连接中断，请重新解析直播源")
             elif not self.last_written:
-                self.wait("检测失败：未收到直播数据")
-                self.post("status","未收到直播数据，30 秒后重新检测")
+                if self.has_backup and self.opts.get("retry",True) and len(self.failed_routes)<5:
+                    self.failed_routes.add(self.last_stream)
+                    self.state = "重连中"
+                    self.next_check = time.monotonic()+3
+                    self.post("status","未收到直播数据，3 秒后重新获取并尝试其他线路")
+                else:
+                    self.failed_routes.clear()
+                    self.wait("检测失败：未收到直播数据")
+                    self.post("status","未收到直播数据，30 秒后重新检测")
             else:
                 self.probe()
             return
