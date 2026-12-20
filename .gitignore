@@ -6,6 +6,7 @@ test-config.json
 *.flv
 *.mp4
 .buildtools/
+buildtools-local/
 build/
 dist/
 *.spec
@@ -19,3 +20,7 @@ settings.json
 *.env
 *.zip
 *.exe
+assets/support/
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/

@@ -1,6 +1,7 @@
 {
   "app_name": "切片工具箱",
-  "theme": "dark",
+  "version": "0.3.2",
+  "theme": "system",
   "accent": "#CDECFE",
   "icon": "app.png",
   "windows_icon": "app.ico"

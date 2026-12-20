@@ -1,16 +1,19 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import subprocess
+from replay_download import progress_text, transfer
 import threading
 from urllib.parse import urlsplit
 
 import pocket
+import storage
 from playback import Player
 from PySide6.QtCore import Qt, QDate, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QFont, QFontMetrics
 from PySide6.QtWidgets import (QApplication, QDialog, QComboBox, QDateEdit, QTableWidget,
                                QTableWidgetItem, QHeaderView, QAbstractItemView, QCheckBox)
 from tasks import clean
+from naming import replay_path, replay_names
+import sqlite3
 
 
 @dataclass(frozen=True)
@@ -75,55 +78,9 @@ def replay_url(show):
     raise ValueError("回放不可用")
 
 
-def progress_text(duration, micros, size):
-    seconds = 0
-    for part in duration.split(":"):
-        if not part.isdecimal():
-            seconds = 0
-            break
-        seconds = seconds*60+int(part)
-    pct = f"{min(99,max(0,micros)//(seconds*10000))}%" if seconds else "下载中"
-    if size and pct=="0%":
-        pct = "不足 1%"
-    return f"{pct} · {size/1048576:.1f} MB"
-
-
 def download(show, path, exe, cancel, progress):
-    if path.exists() or cancel.is_set():
-        return
-    url = replay_url(show)
-    if cancel.is_set():
-        return
-    path.parent.mkdir(parents=True,exist_ok=True)
-    temp = path.with_suffix(".part.mp4")
-    cmd = [str(exe),"-nostdin","-v","error","-xerror","-y","-rw_timeout","15000000",
-           "-protocol_whitelist","http,https,tcp,tls,crypto","-i",url,
-           "-map","0:v?","-map","0:a?","-c","copy","-progress","pipe:1","-stats_period","0.4",str(temp)]
-    with subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                          creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as proc:
-        # Read timestamps independently so cancellation still works on a stalled connection.
-        def read_progress():
-            for raw in proc.stdout:
-                key,_,value = raw.strip().partition(b"=")
-                if key==b"out_time_us" and value.isdigit() and temp.exists():
-                    progress(progress_text(show.duration,int(value),temp.stat().st_size))
-        reader = threading.Thread(target=read_progress,daemon=True)
-        reader.start()
-        try:
-            while proc.poll() is None:
-                if cancel.wait(.2):
-                    return
-            reader.join()
-            if proc.returncode or not temp.exists() or temp.stat().st_size<1024:
-                raise RuntimeError("下载失败，请重试")
-            if not cancel.is_set() and not path.exists():
-                temp.rename(path)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            reader.join()
-            temp.unlink(missing_ok=True)
+    transfer(lambda:replay_url(show), show.duration, path, exe, cancel, progress,
+             cache_dir=storage.cache(path,show.live))
 
 
 class DateInput(QDateEdit):
@@ -142,7 +99,7 @@ class HistoryDialog(QDialog):
     def __init__(self, window, box, line, label, button):
         super().__init__(window)
         self.w, self.button = window,button
-        self.resize(1120,680)
+        self.resize(1180,700)
         self.setWindowFlag(Qt.WindowMaximizeButtonHint,True)
         self.player = None
         self.helpers = box,line,label,button
@@ -180,13 +137,13 @@ class HistoryDialog(QDialog):
         self.table.setHorizontalHeaderLabels(["选取","开播时间","标题","类型","下载进度","时长","播放","下载"])
         self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.Stretch)
         self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(52)
+        self.table.verticalHeader().setDefaultSectionSize(60)
         self.table.setShowGrid(False)
         self.title_font = QFont()
         self.title_font.setFamilies(["Microsoft YaHei UI","Segoe UI Emoji","Noto Color Emoji","Apple Color Emoji"])
         self.metrics = QFontMetrics(self.title_font)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        for i,width in ((0,56),(1,162),(3,64),(4,176),(5,94),(6,92),(7,116)):
+        for i,width in ((0,56),(1,162),(3,64),(4,260),(5,94),(6,92),(7,116)):
             self.table.setColumnWidth(i,width)
         layout.addWidget(self.table,1)
         self.info = label("","muted")
@@ -303,8 +260,8 @@ class HistoryDialog(QDialog):
             self.start_next()
             self.draw()
 
-    def path(self,x):
-        return self.w.folder/(self.folder_name+"（口袋48）")/x.start.strftime("%Y-%m-%d")/"直播回放"/(x.live+".mp4")
+    def path(self,x,**kwargs):
+        return replay_path(self.w.folder/(self.folder_name+"（口袋48）"),x,**kwargs)
 
     def toggle(self,key,on):
         if on:
@@ -329,6 +286,12 @@ class HistoryDialog(QDialog):
         scroll = t.verticalScrollBar().value()
         t.setRowCount(0)
         available = set()
+        names = {}
+        if self.results:
+            try:
+                names = replay_names(self.w.folder/(self.folder_name+"（口袋48）"))
+            except (OSError,sqlite3.Error) as exc:
+                self.info.setText("读取回放记录失败："+str(exc))
         for key,x in self.results.items():
             if self.kind.currentIndex() and self.kind.currentText()!=x.kind:
                 continue
@@ -342,7 +305,7 @@ class HistoryDialog(QDialog):
                         cell.setText(x.kind+"直播")
                 cell.setToolTip(value)
                 t.setItem(row,col,cell)
-            path = self.path(x)
+            path = self.path(x,names=names)
             play = self.button("播放",lambda x=x,p=path:self.play(x,p),
                                tip="播放本地文件" if path.is_file() else "在线播放")
             play.setAutoDefault(False)
@@ -354,7 +317,7 @@ class HistoryDialog(QDialog):
                 action = self.button("打开目录",lambda p=path:self.w.open_folder(p.parent))
             elif key in self.queue:
                 cell.setText(self.progress.get(key,"连接中" if key==self.running else "排队中"))
-                cell.setToolTip("百分比按已下载的回放时长估算")
+                cell.setToolTip("百分比按回放时长估算。取消后保留已缓存的分片，可重新下载续传。")
                 action = self.button("取消下载" if key==self.running else "取消排队",lambda k=key:self.cancel(k))
             else:
                 available.add(key)
@@ -364,6 +327,7 @@ class HistoryDialog(QDialog):
                 t.setCellWidget(row,0,check)
                 msg = self.messages.get(key,"")
                 cell.setText(("已取消" if msg=="已取消下载" else "下载失败") if msg else "未下载")
+                cell.setToolTip(msg)
                 action = self.button("重试" if msg else "下载",lambda x=x:self.enqueue([x]),tip=msg)
             action.setAutoDefault(False)
             t.setCellWidget(row,7,action)
@@ -383,7 +347,12 @@ class HistoryDialog(QDialog):
             self.info.setText("请先在设置中选择 FFmpeg")
             return
         for x in items:
-            self.queue.setdefault(x.live,(x,self.path(x),threading.Event()))
+            if x.live not in self.queue:
+                try:
+                    self.queue[x.live] = (x,self.path(x,reserve=True),threading.Event())
+                except (OSError,sqlite3.Error) as exc:
+                    self.info.setText("无法保存回放："+str(exc))
+                    break
         self.start_next()
         self.draw()
 

@@ -1,5 +1,10 @@
 import json
+import platform
+import time
+import storage
+import updates
 import queue
+import re
 import shutil
 import sys
 import threading
@@ -7,6 +12,7 @@ from pathlib import Path
 from tasks import Job, link, clean, HIGHEST
 
 ROOT = Path(__file__).resolve().parent
+APP_DIR = Path(sys.executable).parent if getattr(sys,"frozen",False) else ROOT
 sys.path.insert(0, str(ROOT / "runtime-qt"))
 if __name__ == "__main__":
     try:
@@ -15,12 +21,12 @@ if __name__ == "__main__":
         print("无法加载界面组件。请检查 runtime-qt 文件夹，或在本目录运行以下命令修复：")
         print(f'"{sys.executable}" -m pip install --upgrade --target runtime-qt -r requirements.txt')
         sys.exit(str(exc))
-from PySide6.QtCore import Qt, QTimer, QUrl, QStandardPaths, QSize
+from PySide6.QtCore import Qt, QTimer, QUrl, QStandardPaths, QSize, QProcess, QEvent, QLockFile
 from PySide6.QtGui import QColor, QPixmap, QIcon, QPainter, QDesktopServices, QFontDatabase
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView, QDialog,
-    QCheckBox, QMenu, QSystemTrayIcon, QTextEdit,
+    QCheckBox, QMenu, QSystemTrayIcon, QTextEdit, QTabWidget,
     QApplication, QWidget, QFrame, QLabel, QHBoxLayout, QVBoxLayout, QPushButton,
     QComboBox, QLineEdit, QListWidget, QListWidgetItem, QStackedWidget,
     QFileDialog, QColorDialog, QInputDialog, QMessageBox, QSlider, QGraphicsBlurEffect
@@ -31,8 +37,27 @@ from replays import HistoryDialog
 
 ASSETS = ROOT / "assets"
 DEFAULT = json.loads((ASSETS / "defaults.json").read_text("utf8"))
-PAGES = ["快速录制", "直播间管理", "录制记录", "切片管理", "个性化", "设置", "关于", "口袋48"]
-ICONS = ["zap", "radio", "history", "library", "palette", "settings", "info", "monitor"]
+APP_TITLE = f'{DEFAULT["app_name"]} v{DEFAULT["version"]}'
+AUTHOR = "Nikolayevich Vladimir"
+PROFILE = "https://github.com/jiangbaiyan646-sketch"
+REPO = PROFILE+"/ClipToolbox"
+GUIDE_URL = "https://zhuyixin-memory-web-d8bld7d9a80a-1379696668.tcloudbaseapp.com/cliptoolbox/guide/"
+LICENSES = {
+    "切片工具箱 · GPL-3.0-only": ROOT/"LICENSE",
+    "Qt / PySide6 · LGPL-3.0": ASSETS/"LGPL-3.0.txt",
+    "Lucide · 图标许可": ASSETS/"lucide/LICENSE",
+}
+EMAIL = "jiangbaiyan646@gmail.com"
+PAGES = ["快速录制", "直播间管理", "录制记录", "切片管理", "帮助与反馈", "设置", "关于", "口袋48", "赞赏作者"]
+ICONS = ["zap", "radio", "history", "library", "library", "settings", "info", "monitor", "heart"]
+
+
+def tab_page(tabs,title):
+    page = QWidget()
+    tabs.addTab(page,title)
+    layout = box(page,gap=14)
+    layout.setContentsMargins(0,18,0,0)
+    return layout
 
 
 def box(parent=None, horizontal=False, margin=0, gap=12):
@@ -96,7 +121,8 @@ class Window(QWidget):
         except (OSError, ValueError):
             self.cfg = {}
         self.rooms = self.cfg.setdefault("rooms", {})
-        self.folder = Path(self.cfg.get("folder") or (Path.home() / "Videos" / "切片工具箱"))
+        default_folder = APP_DIR/"Recordings" if storage.portable else Path.home()/"Videos"/"切片工具箱"
+        self.folder = Path(self.cfg.get("folder") or default_folder)
         self.events = queue.Queue()
         self.notes = self.cfg.setdefault("notes",{})
         self.jobs = {}
@@ -108,7 +134,7 @@ class Window(QWidget):
         self.exiting = False
         self.streams = []
         self.version = 0
-        self.setWindowTitle(DEFAULT["app_name"])
+        self.setWindowTitle(APP_TITLE)
         self.setWindowIcon(QIcon(str(ASSETS / DEFAULT["icon"])))
         self.resize(1130, 780)
         self.setMinimumSize(920, 710)
@@ -143,22 +169,26 @@ class Window(QWidget):
         self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
         line(main, self.notice, None, button("打开目录", self.open_folder,"folder-open","flat"))
         self.views = {}
-        for i in [1,0,7,2,3,4,5,6]:
+        for i in range(len(PAGES)):
+            page = QWidget()
+            self.stack.addWidget(page)
+            self.views[i] = box(page,gap=16)
+        self.nav = [None]*len(PAGES)
+        for i in [1,0,7,2,3,5,4,8,6]:
             name = PAGES[i]
-            if i == 4:
+            if i == 5:
                 nav.addStretch()
             b = button("   "+name, lambda i=i:self.go(i), ICONS[i], "nav")
             b.setCheckable(True)
             nav.addWidget(b)
-            self.nav.insert(i,b)
-            page = QWidget()
-            self.stack.insertWidget(i,page)
-            self.views[i] = box(page, gap=16)
+            self.nav[i] = b
         self.build_home()
         self.pocket = PocketView(self,self.views[7],line,label,button)
         self.history = HistoryDialog(self,box,line,label,button)
         self.build_lists()
         self.build_preferences()
+        self.build_help()
+        self.build_support()
         self.theme()
         self.setup_tray()
         self.go(1)
@@ -170,11 +200,16 @@ class Window(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(300)
+        self.update_timer = QTimer(self)
+        self.update_timer.timeout.connect(self.auto_update)
+        if storage.data and "--check" not in sys.argv:
+            self.update_timer.start(3600000)
+            QTimer.singleShot(3500,self.auto_update)
         self.tick()
 
     def build_home(self):
         v = self.views[0]
-        self.url = QLineEdit(placeholderText="粘贴抖音或微博直播间链接")
+        self.url = QLineEdit(placeholderText="粘贴抖音分享文案、直播间号或微博直播链接")
         self.url.setClearButtonEnabled(True)
         self.url.textChanged.connect(self.invalidate)
         self.url.returnPressed.connect(self.resolve)
@@ -269,10 +304,10 @@ class Window(QWidget):
             for c in range(4):
                 self.table.setItem(r,c,QTableWidgetItem())
             self.table.item(r,0).setText(j.title)
-            self.table.item(r,0).setToolTip(j.url)
+            self.table.item(r,0).setToolTip(j.room_url)
             cell = QWidget()
             row = box(cell,True,gap=4)
-            j.action = button("",lambda j=j:self.switch(j),name="pill")
+            j.action = button("",lambda j=j:self.room_action(j),name="pill")
             j.action.setFixedWidth(114)
             more = button("",lambda j=j:self.menu(j),"settings","more","直播间设置")
             more.setIcon(icon("settings",self.colors[0]))
@@ -298,17 +333,26 @@ class Window(QWidget):
                 self.table.item(r,c).setText(t)
             self.table.item(r,1).setToolTip(j.error)
             self.table.item(r,1).setForeground(QColor("#38ae87" if active else "#dd8547" if j.busy or j.error else self.colors[0]))
-            j.action.setText(self.action_text(j))
+            j.action.setText("录制详情" if j.show_details else self.action_text(j))
             j.action.setEnabled(j.state!="保存中")
-            color = "#ff9ca6" if active else "#ffce91" if j.busy else self.accent
-            ink = self.colors[1] if not j.busy else "#1a2026"
+            cancel = j.busy and not j.show_details
+            color = "#ffce91" if cancel else self.accent
+            ink = "#1a2026" if cancel else self.colors[1]
             style = f"background:{color};color:{ink};border-radius:18px;min-height:36px;max-height:36px;padding:0;font-weight:600"
             if j.action.styleSheet()!=style:
                 j.action.setStyleSheet(style)
 
+    def room_action(self,j):
+        # A state change between UI refreshes must never stop a recording.
+        if j.show_details or j.action.text()=="录制详情":
+            self.detail(j)
+        elif j.action.text()==self.action_text(j):
+            self.switch(j)
+        else:
+            self.update_rows()
+
     def menu(self,j):
         menu = QMenu(self)
-        detail = menu.addAction("查看录制详情")
         history = menu.addAction("历史直播")
         history.setVisible(j.platform=="口袋48")
         edit = menu.addAction("直播间设置")
@@ -320,9 +364,7 @@ class Window(QWidget):
         remove = menu.addAction("取消关注" if pocket else "移除收藏")
         remove.setEnabled(pocket or not j.busy)
         action = menu.exec(j.action.mapToGlobal(j.action.rect().bottomRight()))
-        if action==detail:
-            self.detail(j)
-        elif action==history:
+        if action==history:
             self.history.open_member(j.url.split(":")[1],j.name)
         elif action==edit:
             self.edit(j)
@@ -331,7 +373,7 @@ class Window(QWidget):
         elif action==folder:
             self.open_folder(self.folder/j.title)
         elif action==copy:
-            QApplication.clipboard().setText(j.url)
+            QApplication.clipboard().setText(j.room_url)
         elif action==remove and not j.busy:
             if QMessageBox.question(self,"移除收藏","移除 "+j.title+"？已保存的视频将保留。")==QMessageBox.Yes:
                 del self.jobs[j.url]
@@ -347,11 +389,15 @@ class Window(QWidget):
         v = box(d,margin=22)
         name = QLineEdit(j.name if j else "")
         url = QLineEdit(j.url if j else raw)
+        url.setPlaceholderText("抖音分享文案、直播间号或微博直播链接")
         platform = label("")
         pref = QComboBox()
         opts = j.opts if j else {}
         def detect():
             p = link(url.text())[1]
+            match = re.search(r"【([^】]+)】正在直播",url.text())
+            if not j and p=="抖音" and match and not name.text().strip():
+                name.setText(clean(match[1]))
             platform.setText(p or "自动识别")
             pref.clear()
             pref.addItems([HIGHEST]+(["1080p","720p","540p","480p"] if p=="微博" else ["原画/高码率","高清","标清","流畅","极速"]))
@@ -367,11 +413,24 @@ class Window(QWidget):
                            ("直播间 ID",label(str(room))),("画质",label("默认可用画质"))])
         else:
             fields.extend([("直播间链接",url),("平台",platform),("优先画质",pref)])
-        if j and j.busy:
-            name.setReadOnly(True)
-            url.setReadOnly(True)
         for title,field in fields:
             line(v,label(title),field).setStretch(1,1)
+        if j:
+            hint = label("录制、重连或保存期间无法修改名称和链接。","muted")
+            v.addWidget(hint)
+            def sync_lock():
+                locked = j.identity_locked if not pocket else j.busy
+                if locked:
+                    name.setText(j.name)
+                    if url.text()!=j.url:
+                        url.setText(j.url)
+                name.setReadOnly(locked)
+                url.setReadOnly(locked)
+                hint.setVisible(locked and not pocket)
+            sync_lock()
+            watch = QTimer(d)
+            watch.timeout.connect(sync_lock)
+            watch.start(200)
         auto = QCheckBox("程序运行时自动检测开播并录制")
         retry = QCheckBox("意外断流后自动重连")
         auto.setChecked(opts.get("auto",False))
@@ -383,11 +442,17 @@ class Window(QWidget):
         line(v,None,button("取消",d.reject),button("保存",d.accept,"check","primary"))
         while d.exec():
             u,p = (j.url,j.platform) if pocket else link(url.text())
+            if j and url.text()==j.url:
+                u,p = j.url,j.platform
             n = clean(name.text())
+            if j and j.identity_locked and (n!=j.name or u!=j.url):
+                sync_lock()
+                error.setText("任务已开始，名称和链接未修改。")
+                continue
             if not p or not n:
                 error.setText("请填写名称" if pocket else "请填写名称和抖音或微博直播间链接")
                 continue
-            if any(x is not j and (x.url==u or x.title.casefold()==f"{n}（{p}）".casefold()) for x in self.jobs.values()):
+            if any(x is not j and (u in (x.url,x.room_url) or x.title.casefold()==f"{n}（{p}）".casefold()) for x in self.jobs.values()):
                 error.setText("链接或同平台名称重复，请修改")
                 continue
             if j and u==j.url:
@@ -395,7 +460,7 @@ class Window(QWidget):
                 j.name = n
                 j.opts.update(name=n,quality=HIGHEST if pocket else pref.currentText(),
                               auto=auto.isChecked(),retry=retry.isChecked())
-                if was_auto and not auto.isChecked() and j.state in ("等待开播","连接失败"):
+                if was_auto and not auto.isChecked() and j.busy and not j.identity_locked:
                     j.stop()
                 elif auto.isChecked() and not j.busy:
                     self.switch(j)
@@ -403,18 +468,25 @@ class Window(QWidget):
                 self.rows()
                 self.status("已保存 "+j.title)
                 break
+            resume = j and j.busy and not (j.opts.get("auto") and not auto.isChecked())
             if j:
+                j.version += 1
                 del self.rooms[j.url]
                 del self.jobs[j.url]
             self.rooms[u] = dict(name=n,quality=pref.currentText(),auto=auto.isChecked(),retry=retry.isChecked())
             job = Job(u,self.rooms[u],self.events,self.ffmpeg)
             self.jobs[u] = job
+            if j and self.current is j:
+                self.current = job
             self.save()
             self.rows()
-            if auto.isChecked():
+            if auto.isChecked() or resume:
                 job.probe()
             self.status("已保存 "+job.title)
             break
+        if j:
+            watch.stop()
+        d.deleteLater()
 
     def play(self,w,folder=False):
         item = w.currentItem()
@@ -474,7 +546,10 @@ class Window(QWidget):
         kind = "完整录播" if i==2 else "实时切片"
         if i==0:
             j = self.current
-            paths = [] if not j.session else (j.session.parent.parent/kind).glob(j.session.stem.split("_完整")[0]+"_切片*.mp4")
+            paths = []
+            if j.session:
+                prefix = j.rec.broadcast.prefix if j.rec.broadcast else j.session.stem.split("_完整")[0]+"_切片"
+                paths = (j.session.parent.parent/kind).glob(prefix+"*.mp4")
         else:
             paths = list(self.folder.glob("*/*/"+kind+"/*"))
             if i==2:
@@ -508,10 +583,14 @@ class Window(QWidget):
             w.setCurrentRow(0)
 
     def build_preferences(self):
-        v = self.views[4]
+        tabs = QTabWidget()
+        self.views[5].addWidget(tabs)
+        s = tab_page(tabs,"常规设置")
+        store = tab_page(tabs,"存储管理")
+        v = tab_page(tabs,"个性化")
         self.mode = QComboBox()
         self.mode.addItems(["深色","浅色","跟随系统"])
-        self.mode.setCurrentIndex(self.cfg.get("mode",0))
+        self.mode.setCurrentIndex(self.cfg.get("mode",2))
         self.mode.currentIndexChanged.connect(lambda n:self.pref("mode",n))
         line(v,label("主题模式","sub"),None,self.mode)
         self.color = button("",self.pick_color,"palette","primary")
@@ -530,55 +609,326 @@ class Window(QWidget):
             self.sliders[k] = slider
         v.addStretch()
         line(v,None,button("恢复默认外观",self.reset_theme,"rotate-ccw"))
-        s = self.views[5]
         self.paths = {}
-        for key,title in [("folder","录制与切片保存位置"),("bin","FFmpeg 文件夹")]:
-            s.addWidget(label(title,"sub"))
+        self.ffmode = QComboBox()
+        self.ffmode.addItems(["内置优先","自定义文件夹"])
+        self.ffmode.setCurrentIndex(int(bool(self.cfg.get("bin"))))
+        self.ffmode.activated.connect(self.set_ffmode)
+        self.ffresult = label("","muted")
+        line(s,label("FFmpeg","sub"),None,self.ffmode,button("检测版本",self.read_diagnostic,"activity"))
+        for key,title in [("bin","FFmpeg"),("folder","录制文件位置"),("data","软件数据位置（含缓存）")]:
+            pane = s if key=="bin" else store
+            if key!="bin":
+                pane.addWidget(label(title,"sub"))
             field = QLineEdit()
             field.setReadOnly(True)
             self.paths[key] = field
-            line(s,field,button("选择文件夹",lambda k=key:self.choose(k),"folder-open")).setStretch(0,1)
+            line(pane,field,button("选择文件夹",lambda k=key:self.choose(k),"folder-open")).setStretch(0,1)
+        s.addWidget(self.ffresult)
+        self.space = label("","muted")
+        store.addWidget(self.space)
+        line(store,button("打开数据目录",lambda:self.open_folder(self.config.parent.parent),"folder-open"),
+             None,button("清理下载缓存",self.clear_cache,"trash-2"))
+        store.addStretch()
+        line(store,button("导入旧版收藏与备注",self.import_old,"history"),None)
+        tabs.currentChanged.connect(lambda i:self.show_paths() if i==1 else None)
         self.show_paths()
         self.close_mode = QComboBox()
         self.close_mode.addItems(["每次询问","最小化到托盘","停止全部并退出"])
         self.close_mode.setCurrentIndex(self.cfg.get("close",0))
         self.close_mode.currentIndexChanged.connect(lambda n:self.pref("close",n))
         line(s,label("关闭窗口时","sub"),None,self.close_mode)
+        self.check_auto = QCheckBox("自动检查更新")
+        self.check_auto.setChecked(self.cfg.get("updates",True))
+        self.check_auto.toggled.connect(lambda on:self.pref("updates",on))
+        self.check_button = button("检查更新",self.check_release,"rotate-ccw")
+        self.update_text = label("","muted")
+        self.updating = False
+        self.cancel_update = threading.Event()
+        self.abort_update = button("取消下载",self.cancel_update.set,"x")
+        self.abort_update.hide()
+        line(s,label(APP_TITLE,"sub"),None,self.check_auto,self.check_button)
+        line(s,self.update_text,None,self.abort_update,button("GitHub 发布页",lambda:self.open_link(updates.RELEASES),"link","flat"))
         s.addStretch()
         about = self.views[6]
-        image = label("")
-        image.setPixmap(QPixmap(str(ASSETS/"app.png")).scaledToWidth(100, Qt.SmoothTransformation))
-        about.addWidget(image)
-        about.addWidget(label(DEFAULT["app_name"]+"   ·   v0.2.7 测试版","brand"))
-        about.addWidget(label("抖音与微博直播录制  /  实时切片","muted"))
-        about.addWidget(button("Lucide 图标许可",lambda:QDesktopServices.openUrl(QUrl.fromLocalFile(str(ASSETS/"lucide/LICENSE")))))
         about.addStretch()
+        image = label("")
+        logo = QPixmap(str(ASSETS/DEFAULT["icon"])).scaledToWidth(192,Qt.SmoothTransformation)
+        logo.setDevicePixelRatio(2)
+        image.setPixmap(logo)
+        for item in (image,label(DEFAULT["app_name"],"title"),
+                     label(f'ClipToolbox   ·   v{DEFAULT["version"]}',"sub"),
+                     label("抖音、微博、口袋48直播录制与实时切片","muted")):
+            about.addWidget(item,0,Qt.AlignHCenter)
+        about.addSpacing(8)
+        line(about,None,
+             button("GitHub 项目",lambda:self.open_link(REPO),"link","flat",REPO),
+             button("反馈问题",lambda:self.open_link(REPO+"/issues"),"info","flat",REPO+"/issues"),
+             button("开源许可",self.show_licenses,"library","flat"),None)
+        about.addStretch()
+        about.addWidget(button("Presented by "+AUTHOR,lambda:self.open_link(PROFILE),
+                               name="credit",tip=PROFILE),0,Qt.AlignHCenter)
+        rule = QFrame(objectName="creditRule")
+        rule.setFixedHeight(1)
+        about.addWidget(rule)
+        about.addWidget(label("Copyright © 2026 "+AUTHOR,"muted"),0,Qt.AlignHCenter)
+        about.addStretch()
+
+    def build_help(self):
+        contact = self.views[4]
+        contact.addWidget(label("使用帮助","sub"))
+        line(contact,button("使用教程",self.open_guide,"link"),
+             button("常见问题",lambda:self.open_guide(True),"info"),None,
+             button("选择网页文件",self.choose_guide,"folder-open"),
+             button("设置教程网址",self.guide_url,"link"))
+        contact.addSpacing(12)
+        contact.addWidget(label("邮件反馈","sub"))
+        address = QLineEdit(EMAIL)
+        address.setReadOnly(True)
+        line(contact,address,button("复制邮箱",lambda:self.copy_feedback(EMAIL,"邮箱"),"clipboard")).setStretch(0,1)
+        line(contact,button("GitHub Issues",lambda:self.open_link(REPO+"/issues"),"link"),
+             button("更新日志",lambda:self.open_link(REPO+"/releases"),"history"),None)
+        contact.addSpacing(12)
+        contact.addWidget(label("诊断信息","sub"))
+        self.diagnostic = label("")
+        self.diagnostic.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        contact.addWidget(self.diagnostic)
+        line(contact,button("复制诊断信息",lambda:self.copy_feedback(self.diagnostic.text(),"诊断信息"),"clipboard"),None)
+        contact.addStretch()
+        self.ffprobe_version = QProcess(self)
+        self.ffprobe_version.finished.connect(self.version_ready)
+        self.ffprobe_version.errorOccurred.connect(lambda *_:self.show_diagnostic("读取失败"))
+
+
+    def choose_guide(self):
+        file,_ = QFileDialog.getOpenFileName(self,"选择使用教程","","网页 (*.html *.htm)")
+        if file:
+            self.cfg["guide"] = QUrl.fromLocalFile(file).toString()
+            self.save()
+            self.status("已设置教程文件")
+        return bool(file)
+
+    def guide_url(self):
+        address,ok = QInputDialog.getText(self,"设置教程网址","HTTPS 网址",text=self.cfg.get("guide",GUIDE_URL))
+        if not ok:
+            return
+        url = QUrl(address.strip())
+        if not url.isValid() or url.scheme()!="https" or not url.host():
+            return self.status("请输入有效的 HTTPS 网址")
+        self.cfg["guide"] = url.toString()
+        self.save()
+        self.status("已设置教程网址")
+
+    def open_guide(self,faq=False):
+        url = QUrl(self.cfg.get("guide") or GUIDE_URL)
+        if url.scheme()!="https" and not (url.isLocalFile() and Path(url.toLocalFile()).is_file()
+                                           and Path(url.toLocalFile()).suffix.lower() in (".html",".htm")):
+            if not self.choose_guide():
+                return
+            url = QUrl(self.cfg["guide"])
+        if faq:
+            url.setFragment("faq")
+        self.open_link(url.toString())
+
+    def import_old(self):
+        folder = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
+        file,_ = QFileDialog.getOpenFileName(self,"选择旧版 settings.json",folder,"配置文件 (*.json)")
+        if not file:
+            return
+        try:
+            old = json.loads(Path(file).read_text("utf-8-sig"))
+            rooms,notes = old.get("rooms",{}),old.get("notes",{})
+            new = {}
+            for url,opts in rooms.items():
+                if url in self.rooms or not url.startswith(("https://","http://","pocket48:")):
+                    continue
+                name = opts if isinstance(opts,str) else opts.get("name")
+                if isinstance(name,str) and name.strip():
+                    new[url] = dict(name=name,auto=False,retry=True)
+            added = {k:v for k,v in notes.items() if k not in self.notes and isinstance(v,str)}
+        except (ValueError,OSError,AttributeError,TypeError):
+            return self.status("无法读取旧版配置")
+        if not new and not added:
+            return self.status("没有新的收藏或备注")
+        if QMessageBox.question(self,"导入旧版数据",f"新增 {len(new)} 个收藏、{len(added)} 条备注。保留现有内容，不开启自动录制。继续吗？")!=QMessageBox.Yes:
+            return
+        self.rooms.update(new)
+        self.notes.update(added)
+        for url,opts in new.items():
+            self.jobs[url] = Job(url,opts,self.events,self.ffmpeg)
+        self.save()
+        self.rows()
+        self.status("导入完成")
+
+    def copy_feedback(self,value,title):
+        QApplication.clipboard().setText(value)
+        self.status(title+"已复制")
+
+    def show_diagnostic(self,version):
+        self.ffresult.setText("FFmpeg "+version)
+        self.diagnostic.setText(f"{APP_TITLE}\n{platform.system()} {platform.release()} · {platform.machine()}\nFFmpeg {version}")
+
+    def read_diagnostic(self):
+        proc = self.ffprobe_version
+        if proc.state()!=QProcess.NotRunning:
+            return
+        exe = self.ffmpeg()
+        self.show_diagnostic("检测中…" if exe else "未找到")
+        if exe:
+            proc.start(str(exe),["-version"])
+
+    def version_ready(self,*_):
+        output = bytes(self.ffprobe_version.readAllStandardOutput()).decode(errors="replace")
+        match = re.match(r"ffmpeg version ([\w.+-]{1,60})",output)
+        self.show_diagnostic(match[1] if match else "读取失败")
+
+    def build_support(self):
+        layout = self.views[8]
+        layout.addStretch()
+        layout.addWidget(label("感谢你对切片工具箱的支持","brand"),0,Qt.AlignHCenter)
+        layout.addWidget(label("赞赏完全自愿，不影响任何功能的使用。","muted"),0,Qt.AlignHCenter)
+        codes = box(horizontal=True,gap=28)
+        layout.addLayout(codes)
+        codes.addStretch()
+        for name,title in (("wechat","微信支付"),("alipay","支付宝")):
+            path = ASSETS/"support"/(name+".png")
+            if not path.exists():
+                continue
+            pix = QPixmap(str(path))
+            if pix.isNull():
+                continue
+            column = box(gap=6)
+            codes.addLayout(column)
+            code = button("",lambda p=pix,t=title:self.enlarge_code(p,t),name="code",tip="放大"+title+"收款码")
+            code.setFixedSize(264,356)
+            code.setIcon(QIcon(pix))
+            code.setIconSize(QSize(258,350))
+            column.addWidget(code)
+            column.addWidget(label(title,"sub"),0,Qt.AlignHCenter)
+        if codes.count()==1:
+            codes.addWidget(label("此版本未附带赞赏码","muted"))
+        codes.addStretch()
+        layout.addStretch()
+
+    def enlarge_code(self,pix,title):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        area = self.screen().availableGeometry()
+        image = label("")
+        image.setPixmap(pix.scaled(int(area.width()*.8),int(area.height()*.8),
+                                   Qt.KeepAspectRatio,Qt.SmoothTransformation))
+        box(dialog,margin=10).addWidget(image)
+        dialog.exec()
+
+    def open_link(self,url):
+        if not QDesktopServices.openUrl(QUrl(url)):
+            self.status("无法打开浏览器："+url)
+
+    def show_licenses(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("开源许可")
+        dialog.resize(730,540)
+        layout = box(dialog,margin=18)
+        selector = QComboBox()
+        selector.addItems([*LICENSES,"第三方组件与源码"])
+        layout.addWidget(selector)
+        text = QTextEdit()
+        text.setReadOnly(True)
+        layout.addWidget(text,1)
+        def display(name):
+            if name in LICENSES:
+                body = LICENSES[name].read_text("utf8")
+            else:
+                body = ("切片工具箱的原创代码采用 GPL-3.0-only，不提供任何担保。\n"
+                        "第三方组件保留各自的许可。\n\n"
+                        "Qt / PySide6 6.8.3 · LGPLv3（须结合 GPLv3 正文阅读）\n"
+                        "https://download.qt.io/archive/qt/6.8/6.8.3/\n\n"
+                        "Windows 内置 FFmpeg · 独立进程，实际许可取决于构建选项\n"
+                        "https://ffmpeg.org/legal.html\n\n"
+                        "Python · https://www.python.org/downloads/source/\n"
+                        "PyInstaller · https://pyinstaller.org/\n"
+                        "imageio-ffmpeg · https://github.com/imageio/imageio-ffmpeg\n"
+                        "Lucide · https://lucide.dev/")
+            text.setPlainText(body)
+        selector.currentTextChanged.connect(display)
+        display(selector.currentText())
+        line(layout,button("项目源码",lambda:self.open_link(REPO)),None,button("关闭",dialog.accept))
+        dialog.exec()
 
     def show_paths(self):
         self.paths["folder"].setText(str(self.folder))
+        self.paths["data"].setText(str(storage.data or self.config.parent))
         self.paths["bin"].setText(str(self.ffmpeg() or "未找到 FFmpeg"))
+        for field in self.paths.values():
+            field.setCursorPosition(0)
+        if storage.data:
+            try:
+                disk = next(p for p in (self.folder,*self.folder.parents) if p.exists())
+                used = sum(p.stat().st_size for p in storage.managed(storage.data,True))
+                self.space.setText(f"录制盘可用 {shutil.disk_usage(disk).free/2**30:.1f} GB    数据盘可用 {shutil.disk_usage(storage.data).free/2**30:.1f} GB    缓存 {used/2**20:.1f} MB")
+            except (OSError,ValueError,StopIteration):
+                self.space.setText("暂时无法读取存储信息")
+
+    def clear_cache(self):
+        if not storage.data or self.history.queue:
+            return self.status("请先停止回放下载")
+        if QMessageBox.question(self,"清理缓存","清理未完成的回放分片？这些回放将需要重新下载。",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes:
+            try:
+                storage.cleanup(storage.data,True)
+                self.show_paths()
+            except (OSError,ValueError) as exc:
+                self.status(str(exc))
+
+    def set_ffmode(self,index):
+        if index:
+            self.choose("bin")
+        elif not self.history.queue and not any(j.busy for j in self.all_jobs()):
+            self.cfg.pop("bin",None)
+            self.save()
+            self.show_paths()
+            self.read_diagnostic()
+        else:
+            self.status("请先停止所有任务")
+        self.ffmode.setCurrentIndex(int(bool(self.cfg.get("bin"))))
 
     def ffmpeg(self):
         name = "ffmpeg.exe" if sys.platform=="win32" else "ffmpeg"
-        for base in [Path(self.cfg.get("bin") or ROOT),ROOT]:
+        for base in [Path(self.cfg.get("bin") or APP_DIR),APP_DIR,ROOT]:
             for f in (base/name,base/"bin"/name,base/"ffmpeg"/"bin"/name):
                 if f.is_file():
                     return f
         return shutil.which(name)
 
     def choose(self,key):
-        if self.history.queue or any(j.busy for j in self.all_jobs()):
+        if self.updating or self.history.queue or any(j.busy for j in self.all_jobs()):
             return self.status("录制和下载停止后可以更改路径")
         chosen = QFileDialog.getExistingDirectory(self,"选择文件夹")
         if not chosen:
             return
         path = Path(chosen)
+        if key=="data":
+            if not storage.data:
+                return
+            if path.resolve().is_relative_to(self.folder.resolve()) or self.folder.resolve().is_relative_to(path.resolve()):
+                return self.status("软件数据和录制文件目录不能相互包含")
+            if QMessageBox.question(self,"迁移软件数据","迁移配置、记录和缓存到此空目录？视频文件保持原位。",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                return
+            try:
+                storage.relocate(path)
+            except (OSError,ValueError) as exc:
+                self.status(str(exc))
+            self.config = storage.data/"Config/settings.json"
+            self.show_paths()
+            return
         if key=="folder":
+            if storage.data and (path.resolve().is_relative_to(storage.data) or storage.data.is_relative_to(path.resolve())):
+                return self.status("软件数据和录制文件目录不能相互包含")
             self.folder = path
         else:
             name = "ffmpeg.exe" if sys.platform=="win32" else "ffmpeg"
             if not any((d/name).is_file() for d in (path,path/"bin",path/"ffmpeg"/"bin")):
                 return self.status("该目录中没有找到 FFmpeg")
+            self.ffmode.setCurrentIndex(1)
         self.cfg[key] = chosen
         self.save()
         self.show_paths()
@@ -594,7 +944,7 @@ class Window(QWidget):
     def save(self):
         try:
             self.config.parent.mkdir(parents=True,exist_ok=True)
-            self.config.write_text(json.dumps(self.cfg,ensure_ascii=False,indent=2),"utf8")
+            storage.write(self.config,json.dumps(self.cfg,ensure_ascii=False,indent=2))
         except OSError as e:
             self.status(str(e))
 
@@ -617,7 +967,7 @@ class Window(QWidget):
             self.pref("wall",path)
 
     def reset_theme(self):
-        self.mode.setCurrentIndex(0)
+        self.mode.setCurrentIndex(2)
         self.sliders["opacity"].setValue(32)
         self.sliders["blur"].setValue(10)
         self.cfg.update(accent=DEFAULT["accent"],wall="")
@@ -644,7 +994,7 @@ class Window(QWidget):
         self.accent = a = self.cfg.get("accent",DEFAULT["accent"])
         self.color.setText(a.upper())
         light = self.mode.currentIndex()==1 or (self.mode.currentIndex()==2 and
-            QApplication.styleHints().colorScheme()==Qt.ColorScheme.Light)
+            QApplication.styleHints().colorScheme()!=Qt.ColorScheme.Dark)
         bg,side,deck,field,edge,fg,muted,hover = (
             ("#f3f6f8","#ffffff","#ffffff","#edf1f4","#d2dae0","#19222c","#55616c","#dde7ee") if light else
             ("#121418","#191c21","#1c2026","#242931","#333943","#f2f5f8","#a4aebc","#303742"))
@@ -664,11 +1014,21 @@ class Window(QWidget):
         QMenu::item:disabled {{color:{muted}}}
         QPushButton#more {{font-size:24px;padding:0;border:none;background:transparent}}
         QFrame#sidebar {{background:{side};border-right:1px solid {edge}}}
+        QTabWidget::pane {{border:none;border-top:1px solid {edge}}}
+        QTabBar::tab {{padding:10px 19px;color:{muted};background:transparent;border-bottom:3px solid transparent}}
+        QTabBar::tab:selected {{color:{fg};font-weight:600;border-bottom:3px solid {a}}}
+        QTabBar::tab:hover {{background:{hover}}}
+        QPushButton#code {{background:transparent;padding:0;border:1px solid transparent}}
+        QPushButton#code:hover {{border-color:{muted}}}
+        QTextEdit:read-only {{border-radius:6px}}
         QFrame#deck, QListWidget {{background:{deck};border:1px solid {edge};border-radius:8px}}
         QLabel#title {{font-size:25px;font-weight:700}}
         QLabel#brand {{font-size:19px;font-weight:700}}
         QLabel#sub {{font-size:16px;font-weight:600}}
         QLabel#muted {{color:{muted};font-size:14px}}
+        QFrame#creditRule {{background:{edge};border:none}}
+        QPushButton#credit {{background:transparent;border:none;color:{muted};font-size:15px}}
+        QPushButton#credit:hover,QPushButton#credit:focus {{color:{fg};text-decoration:underline}}
         QLabel#clock {{font: bold 46px Consolas,monospace;color:{fg if light else a}}}
         QLabel#metric {{font: 23px Consolas,monospace}}
         QPushButton,QLineEdit,QComboBox {{background:{field};border:1px solid {edge};border-radius:6px;padding:0 14px;min-height:40px}}
@@ -688,6 +1048,7 @@ class Window(QWidget):
         QCalendarWidget QWidget {{background:{side};color:{fg}}}
         QCalendarWidget QAbstractItemView {{selection-background-color:{a};selection-color:{ink}}}
         QListWidget::item {{padding:12px;border-bottom:1px solid {edge}}}
+        QListWidget#topics::item {{padding:8px 12px}}
         QListWidget::item:selected {{background:{hover};color:{fg}}}
         QListWidget::item:disabled {{color:{muted}}}
         QCheckBox {{spacing:9px;min-height:26px}}
@@ -713,6 +1074,8 @@ class Window(QWidget):
             self.detail_origin = 7 if self.stack.currentIndex()==7 else 1
             self.back.setText("返回口袋48" if self.detail_origin==7 else "返回直播间管理")
         self.stack.setCurrentIndex(i)
+        if i==4:
+            self.read_diagnostic()
         if i==7:
             self.pocket.select(self.pocket.mode)
         if i==0:
@@ -774,8 +1137,12 @@ class Window(QWidget):
     def action_text(self,j):
         if j.state=="保存中":
             return "保存中…"
-        if j.state=="录制中":
+        if j.show_details:
             return "停止录制"
+        if j.state=="检测中":
+            return "取消检测"
+        if j.state=="连接中":
+            return "取消连接"
         return "取消等待" if j.busy else "开始录制"
 
     def switch(self,j):
@@ -803,6 +1170,7 @@ class Window(QWidget):
         else:
             j.retries = 0
             j.blocked = False
+            j.failed_routes.clear()
             if j.platform=="口袋48":
                 j.next_check = self.pocket.next_poll = 0
                 j.suppressed = None
@@ -857,6 +1225,9 @@ class Window(QWidget):
     def tick(self):
         while not self.events.empty():
             j,k,v = self.events.get_nowait()
+            if j is self:
+                self.handle_update(k,v)
+                continue
             if j is self.history:
                 self.history.receive(k,v)
                 continue
@@ -877,6 +1248,7 @@ class Window(QWidget):
                 if token==j.version and self.jobs.get(j.url) is j:
                     j.opts["anchor"] = identity
                     self.save()
+                    self.rows()
             elif k=="probe":
                 token,streams,error = v
                 temporary = self.pocket.temporary.get(j.url) is j
@@ -914,6 +1286,97 @@ class Window(QWidget):
                 self.pocket.draw()
         self.update_rows()
         self.show_controls()
+
+    def auto_update(self):
+        if self.check_auto.isChecked() and time.time()-self.cfg.get("checked_at",0)>=86400:
+            self.check_release(True)
+
+    def check_release(self,automatic=False):
+        if self.updating:
+            return
+        self.updating = True
+        self.check_button.setEnabled(False)
+        self.update_text.setText("正在检查更新…")
+        def work():
+            try:
+                self.events.put((self,"release",(updates.latest(),automatic)))
+            except Exception:
+                self.events.put((self,"failed","检查失败，可稍后重试或打开发布页"))
+        threading.Thread(target=work,daemon=True).start()
+
+    def handle_update(self,kind,value):
+        if kind=="percent":
+            self.update_text.setText(f"正在下载更新 {value}%")
+            return
+        self.updating = False
+        self.check_button.setEnabled(True)
+        self.abort_update.hide()
+        if kind=="failed":
+            self.update_text.setText(value)
+            return
+        if kind=="downloaded":
+            self.update_text.setText("下载完成，文件校验通过")
+            if storage.portable:
+                self.open_folder(value.parent)
+                return self.status("请退出后将便携包解压至原目录，保留 Data 文件夹")
+            if self.history.queue or any(j.busy for j in self.all_jobs()):
+                self.open_folder(value.parent)
+                return self.status("任务进行中，结束并退出后请手动运行安装包")
+            if QMessageBox.question(self,"安装更新","现在退出切片工具箱并运行已校验的安装包？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes:
+                if not self.history.queue and not any(j.busy for j in self.all_jobs()):
+                    if QProcess.startDetached(str(value),["/UPDATE"]):
+                        self.quit_all()
+                        return
+            self.open_folder(value.parent)
+            return
+        release,automatic = value
+        tag = release["tag_name"]
+        self.cfg["checked_at"] = int(time.time())
+        self.save()
+        if updates.version(tag)<=updates.version(DEFAULT["version"]):
+            self.update_text.setText("当前已是最新版本")
+            return
+        self.update_text.setText("发现新版本 "+tag)
+        if automatic and self.cfg.get("skip")==tag:
+            return
+        if not self.isVisible():
+            self.tray.showMessage(APP_TITLE,"发现新版本 "+tag+"，可在常规设置中更新")
+            return
+        item = updates.asset(release,storage.portable)
+        dlg = QMessageBox(self)
+        dlg.setWindowTitle("发现新版本 "+tag)
+        dlg.setTextFormat(Qt.PlainText)
+        dlg.setText((release.get("body") or "新版本已发布")[:500])
+        get = dlg.addButton("下载更新" if item else "前往发布页",QMessageBox.AcceptRole)
+        skip = dlg.addButton("跳过此版本",QMessageBox.ActionRole)
+        dlg.addButton("稍后提醒",QMessageBox.RejectRole)
+        dlg.exec()
+        if dlg.clickedButton()==skip:
+            self.cfg["skip"] = tag
+            self.save()
+        elif dlg.clickedButton()==get:
+            if not item or not storage.data:
+                return self.open_link(updates.RELEASES)
+            self.cancel_update.clear()
+            self.updating = True
+            self.check_button.setEnabled(False)
+            self.abort_update.show()
+            self.update_text.setText("连接下载服务器…")
+            def work():
+                try:
+                    path = updates.download(item,storage.data/"Updates",
+                        lambda n:self.events.put((self,"percent",n)),self.cancel_update)
+                    self.events.put((self,"downloaded",path) if path else (self,"failed","已取消更新"))
+                except Exception:
+                    self.events.put((self,"failed","下载或校验失败，可前往发布页"))
+            threading.Thread(target=work,daemon=True).start()
+
+    def changeEvent(self,event):
+        super().changeEvent(event)
+        if (event.type()==QEvent.WindowStateChange and self.isMinimized()
+                and hasattr(self,"tray") and QSystemTrayIcon.isSystemTrayAvailable()):
+            self.tray.show()
+            QTimer.singleShot(0,lambda:self.hide() if self.isMinimized() and self.tray.isVisible() else None)
 
     def setup_tray(self):
         self.tray = QSystemTrayIcon(self.windowIcon(),self)
@@ -964,6 +1427,7 @@ class Window(QWidget):
             event.ignore()
             return
         self.timer.stop()
+        self.cancel_update.set()
         self.history.reject()
         self.history.cancel_downloads()
         self.tray.hide()
@@ -974,9 +1438,46 @@ class Window(QWidget):
         QApplication.quit()
 
 
+def remove_data(legacy,silent=False):
+    pointer = legacy/"storage-v3.txt"
+    if not pointer.is_file():
+        return 0
+    root = Path(pointer.read_text("utf8"))
+    if not root.is_absolute() or not storage.owned(root):
+        return 2
+    files = list(storage.media(root))
+    if not silent:
+        dialog = QDialog()
+        dialog.setWindowTitle("卸载切片工具箱")
+        layout = box(dialog,margin=24)
+        required = QCheckBox("删除程序及快捷方式")
+        required.setChecked(True)
+        required.setEnabled(False)
+        layout.addWidget(required)
+        layout.addWidget(label("同时清除新版的设置、收藏、备注、录制数据库、日志和下载缓存。"))
+        videos = QCheckBox("同时删除已登记的完整录播、实时切片和下载完成的回放")
+        videos.setEnabled(bool(files))
+        layout.addWidget(videos)
+        size = sum(p.stat().st_size for p in files)
+        layout.addWidget(label(f"可确认归属的文件：{len(files)} 个，共 {size/2**30:.2f} GB。旧版和已变更的文件保留。"))
+        line(layout,None,button("取消",dialog.reject),button("继续卸载",dialog.accept))
+        if not dialog.exec():
+            return 1
+        if videos.isChecked():
+            if QMessageBox.warning(None,"永久删除视频",f"确定永久删除 {len(files)} 个文件？不会进入回收站。",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                return 1
+            for path in storage.media(root):
+                if path in files:
+                    path.unlink()
+    storage.cleanup(root)
+    pointer.unlink()
+    return 0
+
+
 if __name__=="__main__":
     app = QApplication(sys.argv)
     app.setApplicationName(DEFAULT["app_name"])
+    app.setApplicationVersion(DEFAULT["version"])
     app.setStyle("Fusion")
     if "--check" in sys.argv:
         import ssl
@@ -986,18 +1487,44 @@ if __name__=="__main__":
         config = Path(sandbox.name)/"settings.json"
         config.write_text(json.dumps({"folder":sandbox.name}), encoding="utf8")
     else:
-        config = Path(QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation))/"settings.json"
+        legacy = Path(QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation))
+        if sys.platform=="win32" and not any(arg in sys.argv for arg in ("--configure","--remove-data")):
+            import ctypes
+            mutex = ctypes.windll.kernel32.CreateMutexW(None,False,r"Local\ClipToolboxWindowsV3")
+        is_portable = bool(getattr(sys,"frozen",False) and not (APP_DIR/"installed.ini").exists())
+        location = APP_DIR if is_portable else legacy
+        location.mkdir(parents=True,exist_ok=True)
+        lock = QLockFile(str(location/"ClipToolbox.lock"))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(1000):
+            QMessageBox.warning(None,APP_TITLE,"切片工具箱正在运行，请从托盘打开或先退出。")
+            sys.exit(2)
+        try:
+            if "--remove-data" in sys.argv and not is_portable:
+                sys.exit(remove_data(legacy,"--quiet" in sys.argv))
+            if "--configure" in sys.argv and len(sys.argv)==4:
+                migrate = sys.argv[3]=="--import-old"
+                storage.initialize(APP_DIR,legacy,False,sys.argv[2],None if migrate else sys.argv[3],migrate)
+                sys.exit(0)
+            installed = getattr(sys,"frozen",False) and not is_portable
+            default = APP_DIR/"Data" if installed and not (legacy/"storage-v3.txt").exists() else None
+            config = storage.initialize(APP_DIR,legacy,is_portable,default,import_old=not installed)
+        except (ValueError,OSError) as exc:
+            QMessageBox.critical(None,APP_TITLE,str(exc))
+            sys.exit(2)
     window = Window(config)
     app.styleHints().colorSchemeChanged.connect(lambda *_:window.theme())
     window.show()
     if "--check" in sys.argv:
         from playback import load_backend, QMediaPlayer
+        if any(not path.read_text("utf8").strip() for path in LICENSES.values()):
+            sys.exit(3)
         load_backend()
         if not QMediaPlayer().isAvailable():
             sys.exit(2)
         if getattr(sys, "frozen", False):
             import subprocess
-            subprocess.run([str(ROOT / "ffmpeg.exe"), "-version"], check=True,
+            subprocess.run([str(APP_DIR / "bin" / "ffmpeg.exe"), "-version"], check=True,
                            capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
         if "--test-live" in sys.argv:
             from smoke_live import verify
