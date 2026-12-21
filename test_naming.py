@@ -91,10 +91,12 @@ class NamingTests(TestCase):
         for title in ["未命名"," ",":*/"]:
             self.assertEqual(replay_path(self.root,replace(x,live="103",title=title)).name,
                              "2026-12-20 23-30-00_直播回放.mp4")
-        with patch("replays.transfer") as transfer:
-            download(x,dest,"ffmpeg",threading.Event(),None)
-            self.assertEqual(transfer.call_args.kwargs["cache_dir"],dest.parent/"101.parts")
-        dest.parent.mkdir(parents=True)
+        with patch("replays.replay_url",return_value="https://example.org/101.mp4"), \
+                patch("replay_download.storage.data",None),patch("replay_download.mux",side_effect=RuntimeError("中断")) as mux:
+            with self.assertRaisesRegex(RuntimeError,"中断"):
+                download(x,dest,"ffmpeg",threading.Event(),None)
+            self.assertEqual(mux.call_args.args[4].parent,dest.parent/"101.parts")
+            self.assertTrue((dest.parent/"101.parts").is_dir())
         old = dest.parent/"101.mp4"
         old.touch()
         self.assertEqual(replay_path(self.root,x,True),old)

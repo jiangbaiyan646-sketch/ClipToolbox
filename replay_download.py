@@ -1,5 +1,6 @@
 """Pocket48 VOD: cache complete MPEG-TS segments and remux without transcoding."""
 import hashlib
+from contextlib import suppress
 import tempfile
 from pathlib import Path
 import storage
@@ -22,6 +23,32 @@ class Interrupted(Exception):
 
 class Retryable(Exception):
     pass
+
+
+MISSING = "直播不存在或已删除"
+PENDING = "回放生成中，请稍后再试"
+EXPIRED = "回放链接已过期，请重新获取"
+NETWORK = "网络连接异常，请稍后重试"
+UNKNOWN = "回放解析失败，请稍后重试"
+
+
+class ReplayError(Exception):
+    """A resolved, user-facing error that reconnecting cannot fix."""
+
+
+def replay_problem(exc):
+    if isinstance(exc,ReplayError):
+        return str(exc)
+    cause = exc.__cause__ or exc
+    if isinstance(cause,HTTPError):
+        if cause.code in (401,403):
+            return "访问被拒绝或链接已过期，请重新获取"
+        if cause.code==429:
+            return "请求过于频繁，请稍后重试"
+        return NETWORK if cause.code>=500 or cause.code==408 else UNKNOWN
+    if isinstance(cause,(OSError,HTTPException)):
+        return NETWORK
+    return UNKNOWN
 
 
 def seconds_of(duration):
@@ -221,7 +248,7 @@ def mux(source,local,expected,duration,temp,exe,cancel,progress):
                     written = max(written,int(value))
                     if not local and temp.exists():
                         progress(progress_text(duration,written,temp.stat().st_size))
-                for token,label in ((b"403","访问被拒绝或链接过期"),(b"404","回放不存在"),
+                for token,label in ((b"403","访问被拒绝或链接过期"),(b"404","媒体地址不可用"),
                                     (b"timed out","连接超时"),(b"No space left","磁盘空间不足"),
                                     (b"Invalid data","音视频数据无效")):
                     if token in raw and key.startswith(b"["):
@@ -260,23 +287,21 @@ def reason(exc):
     return f"连接异常（{type(exc).__name__}）"
 
 
-def transfer(resolve,duration,path,exe,cancel,progress,*,cache_dir=None):
+def transfer(resolve,duration,path,exe,cancel,progress,*,cache_dir=None,live_id=None):
     if path.exists() or cancel.is_set():
         return
-    path.parent.mkdir(parents=True,exist_ok=True)
-    folder = cache_dir or path.with_suffix(".parts")
-    folder.mkdir(exist_ok=True)
-    temp = folder/"output.part.mp4"
-    if storage.data:
-        with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".cliptoolbox-",suffix=".part.mp4",delete=False) as handle:
-            temp = Path(handle.name)
     log_dir = storage.data/"Logs" if storage.data else path.parent
-    log_dir.mkdir(exist_ok=True)
     def log(message):
-        with (log_dir/"回放下载.log").open("a",encoding="utf-8") as out:
-            out.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {path.stem} {message}\n")
+        # Missing or read-only log directories must not mask the original error.
+        with suppress(OSError):
+            log_dir.mkdir(parents=True,exist_ok=True)
+            with (log_dir/"回放下载.log").open("a",encoding="utf-8") as out:
+                out.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {path.stem} {message}\n")
+            return True
+        return False
 
     for attempt in range(6):
+        temp = None
         try:
             if cancel.is_set():
                 return
@@ -285,10 +310,21 @@ def transfer(resolve,duration,path,exe,cancel,progress,*,cache_dir=None):
                 plan = manifest(url) if urlsplit(url).path.lower().endswith(".m3u8") else None
             except (OSError,HTTPException,RuntimeError) as exc:
                 raise Retryable(reason(exc.__cause__ or exc)) from exc
+            if cancel.is_set():
+                return
+            # storage.cache may migrate old segments, so defer it until resolution succeeds.
+            folder = cache_dir or (storage.cache(path,live_id) if live_id else path.with_suffix(".parts"))
+            folder.mkdir(parents=True,exist_ok=True)
+            path.parent.mkdir(parents=True,exist_ok=True)
             source,expected = (cache_parts(plan,folder,cancel,progress,resolve,log) if plan
                                else (url,seconds_of(duration)))
             if cancel.is_set():
                 return
+            if storage.data:
+                with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".cliptoolbox-",suffix=".part.mp4",delete=False) as handle:
+                    temp = Path(handle.name)
+            else:
+                temp = folder/"output.part.mp4"
             mux(source,bool(plan),expected,duration,temp,exe,cancel,progress)
             if not cancel.is_set() and not path.exists():
                 temp.rename(path)
@@ -297,20 +333,29 @@ def transfer(resolve,duration,path,exe,cancel,progress,*,cache_dir=None):
             return
         except Interrupted:
             return
+        except ReplayError as exc:
+            if not cancel.is_set():
+                log(str(exc))
+                raise
+            return
         except (Retryable,RuntimeError,OSError,ValueError) as exc:
             if cancel.is_set():
                 return
             if isinstance(exc,OSError):
-                msg = f"本地文件错误：{exc.strerror or exc.errno}"
+                msg = "本地文件操作失败，请检查保存位置、写入权限和磁盘空间"
             elif isinstance(exc,ValueError):
                 msg = "回放地址或格式不可用"
             else:
                 msg = str(exc)
-            log(f"第{attempt+1}次 {msg}")
+            logged = log(f"第{attempt+1}次 {exc if isinstance(exc,OSError) else msg}")
             if attempt==5 or not isinstance(exc,Retryable):
-                raise RuntimeError(msg+"（详见回放下载.log）") from exc
+                if isinstance(exc,Retryable) and exc.__cause__:
+                    raise ReplayError(replay_problem(exc.__cause__)) from exc
+                raise RuntimeError(msg+("（详见回放下载.log）" if logged else "")) from exc
             progress(f"重新连接 {attempt+1}/5")
             if cancel.wait(min(2**attempt,15)):
                 return
         finally:
-            temp.unlink(missing_ok=True)
+            if temp is not None:
+                with suppress(OSError):
+                    temp.unlink(missing_ok=True)

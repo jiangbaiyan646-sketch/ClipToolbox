@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import request
 from urllib.parse import urljoin, urlsplit
+from replay_download import replay_problem
 
 import PySide6
 from PySide6.QtCore import Qt, QUrl, QLibrary, Signal
@@ -168,8 +169,8 @@ class Player(QDialog):
                         relay.close()
                     return
                 self.ready.emit(serial,url,relay,"")
-            except Exception:
-                self.ready.emit(serial,"",None,"回放不可用或连接失败")
+            except Exception as exc:
+                self.ready.emit(serial,"",None,replay_problem(exc))
         threading.Thread(target=work,daemon=True).start()
 
     def start(self,serial,url,relay,error):

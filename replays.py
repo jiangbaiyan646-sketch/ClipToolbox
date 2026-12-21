@@ -1,13 +1,14 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from replay_download import progress_text, transfer
+from itertools import count
+from replay_download import (progress_text, transfer, ReplayError,
+                             MISSING, PENDING, EXPIRED, NETWORK, UNKNOWN)
 import threading
 from urllib.parse import urlsplit
 
 import pocket
-import storage
 from playback import Player
-from PySide6.QtCore import Qt, QDate, QUrl
+from PySide6.QtCore import Qt, QDate, QUrl, QTimer
 from PySide6.QtGui import QDesktopServices, QKeySequence, QFont, QFontMetrics
 from PySide6.QtWidgets import (QApplication, QDialog, QComboBox, QDateEdit, QTableWidget,
                                QTableWidgetItem, QHeaderView, QAbstractItemView, QCheckBox)
@@ -30,7 +31,7 @@ def history(member, cursor, start, end, cancel, progress):
     """Walk newest-first pages, stopping at the lower date boundary."""
     found = {}
     visited = set()
-    for page in range(1, 21 if start else 2):
+    for page in count(1):
         if cancel.is_set():
             return [], 0
         visited.add(cursor)
@@ -52,35 +53,67 @@ def history(member, cursor, start, end, cancel, progress):
             found[live] = Replay(member,live,stamp,item.get("title") or "未命名",
                                  kind,str(item.get("duration") or ""))
         cursor = int(data.get("next") or 0)
-        if not oldest or cursor<=0 or cursor in visited or (start and oldest<start):
+        if cursor<=0 or cursor in visited or (start and oldest and oldest<start):
             cursor = 0
             break
+        if not start:
+            break
         progress(page,oldest)
-        if start and cancel.wait(.25):
+        if cancel.wait(.25):
             return [],0
     return list(found.values()),cursor
 
 
 def replay_url(show):
-    data = pocket.api("getLiveOne",liveId=show.live)
-    uid = (data.get("user") or {}).get("userId")
+    try:
+        data = pocket.api("getLiveOne",liveId=show.live)
+    except (ValueError,AttributeError) as exc:
+        raise ReplayError(UNKNOWN) from exc
+    except RuntimeError as exc:
+        if exc.__cause__:
+            raise
+        msg = str(exc)
+        if any(word in msg for word in ("直播不存在","直播已删除","直播已被删除","回放不存在","回放已删除","直播源不存在")):
+            raise ReplayError(MISSING) from exc
+        if any(word in msg for word in ("回放生成中","转码中","尚未转为回放")):
+            raise ReplayError(PENDING) from exc
+        if "过期" in msg and any(word in msg for word in ("链接","地址","签名")):
+            raise ReplayError(EXPIRED) from exc
+        raise ReplayError(UNKNOWN) from exc
+    if not isinstance(data,dict):
+        raise ReplayError(UNKNOWN)
+    user = data.get("user") or {}
+    uid = user.get("userId") if isinstance(user,dict) else None
     if uid and str(uid)!=show.member:
-        raise ValueError("成员不匹配")
-    if data.get("review") in (False,"false","0"):
-        raise ValueError("尚未转为回放")
-    urls = [data.get("playStreamPath"),data.get("reviewUrl"),data.get("streamPath")]
-    urls.extend(s.get("streamPath") for s in data.get("playStreams") or [])
+        raise ReplayError("回放成员不匹配，请重新查询")
+    review = data.get("review")
+    if review in (False,"false","0"):
+        raise ReplayError(PENDING)
+    fields = ("playStreamPath","reviewUrl","streamPath")
+    urls = [data.get(key) for key in fields]
+    streams = data.get("playStreams") or []
+    if not isinstance(streams,list):
+        raise ReplayError(UNKNOWN)
+    urls.extend(s.get("streamPath") for s in streams if isinstance(s,dict))
     for url in urls:
         if isinstance(url,str):
-            p = urlsplit(url)
-            if p.scheme in ("https","http") and p.path.lower().endswith((".m3u8",".mp4",".m4a")):
+            try:
+                p = urlsplit(url)
+            except ValueError:
+                continue
+            if p.scheme in ("https","http") and p.hostname and p.path.lower().endswith((".m3u8",".mp4",".m4a")):
                 return url
-    raise ValueError("回放不可用")
+    # A missing source on a known replay is different from an unfamiliar format.
+    known = review in (True,"true","1") or any(key in data for key in (*fields,"playStreams"))
+    empty = all(url is None or isinstance(url,str) and not url.strip() for url in urls)
+    if known and empty and all(isinstance(s,dict) and "streamPath" in s for s in streams):
+        raise ReplayError(MISSING)
+    raise ReplayError(UNKNOWN)
 
 
 def download(show, path, exe, cancel, progress):
     transfer(lambda:replay_url(show), show.duration, path, exe, cancel, progress,
-             cache_dir=storage.cache(path,show.live))
+             live_id=show.live)
 
 
 class DateInput(QDateEdit):
@@ -117,6 +150,10 @@ class HistoryDialog(QDialog):
         layout = box(self,margin=18)
         self.period = QComboBox()
         self.period.addItems(["全部日期","指定日期","日期范围"])
+        self.auto_query = QTimer(self)
+        self.auto_query.setSingleShot(True)
+        self.auto_query.setInterval(400)
+        self.auto_query.timeout.connect(self.search)
         self.first,self.last = DateInput(),DateInput()
         for field in (self.first,self.last):
             field.setDisplayFormat("yyyy-MM-dd")
@@ -124,7 +161,7 @@ class HistoryDialog(QDialog):
             field.setKeyboardTracking(False)
             field.setDate(QDate.currentDate())
             field.setFixedWidth(144)
-            field.dateChanged.connect(self.invalidate)
+            field.dateChanged.connect(self.date_changed)
         self.kind = QComboBox()
         self.kind.addItems(["全部类型","视频","电台"])
         self.kind.currentIndexChanged.connect(self.draw)
@@ -132,7 +169,7 @@ class HistoryDialog(QDialog):
         self.query.setDefault(True)
         self.to = label("至")
         line(layout,self.period,self.first,self.to,self.last,self.kind,None,self.query)
-        self.period.currentIndexChanged.connect(self.invalidate)
+        self.period.currentIndexChanged.connect(self.date_changed)
         self.table = QTableWidget(0,8)
         self.table.setHorizontalHeaderLabels(["选取","开播时间","标题","类型","下载进度","时长","播放","下载"])
         self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.Stretch)
@@ -170,7 +207,13 @@ class HistoryDialog(QDialog):
             self.search()
         self.draw()
 
+    def date_changed(self):
+        self.invalidate()
+        if self.member and self.period.currentIndex():
+            self.auto_query.start()
+
     def invalidate(self):
+        self.auto_query.stop()
         mode = self.period.currentIndex()
         self.first.setVisible(mode>0)
         self.last.setVisible(mode==2)
@@ -209,7 +252,8 @@ class HistoryDialog(QDialog):
         self.query.setText("停止查询")
         self.info.setText("正在查询历史直播…")
         def progress(page,day):
-            self.w.events.put((self,"page",(cancel,f"已查 {page} 页，查至 {day}")))
+            text = f"已查询 {page} 页" + (f"，查至 {day}" if day else "")
+            self.w.events.put((self,"page",(cancel,text)))
         def run():
             try:
                 result = history(member,cursor,start,end,cancel,progress)
@@ -235,10 +279,8 @@ class HistoryDialog(QDialog):
                 rows,self.cursor = result
                 self.results.update((x.live,x) for x in rows)
                 text = f"已找到 {len(self.results)} 场"
-                if self.cursor and self.period.currentIndex():
-                    text += "，尚未查完，请继续查询"
-                elif not self.results:
-                    text = "未找到公开回放"
+                if not self.results:
+                    text = "所选日期内暂无公开回放" if self.period.currentIndex() else "未找到公开回放"
                 self.info.setText(text)
             self.draw()
         elif kind=="progress":
@@ -326,7 +368,8 @@ class HistoryDialog(QDialog):
                 check.toggled.connect(lambda on,k=key:self.toggle(k,on))
                 t.setCellWidget(row,0,check)
                 msg = self.messages.get(key,"")
-                cell.setText(("已取消" if msg=="已取消下载" else "下载失败") if msg else "未下载")
+                summary = msg if msg in (MISSING,PENDING,EXPIRED,NETWORK,UNKNOWN) else "下载失败"
+                cell.setText(("已取消" if msg=="已取消下载" else summary) if msg else "未下载")
                 cell.setToolTip(msg)
                 action = self.button("重试" if msg else "下载",lambda x=x:self.enqueue([x]),tip=msg)
             action.setAutoDefault(False)
@@ -334,8 +377,7 @@ class HistoryDialog(QDialog):
         t.verticalScrollBar().setValue(scroll)
         self.selected.intersection_update(available)
         self.update_selection()
-        self.more.setVisible(bool(self.cursor) and not self.request)
-        self.more.setText("继续查询" if self.period.currentIndex() else "加载更多")
+        self.more.setVisible(not self.period.currentIndex() and bool(self.cursor) and not self.request)
         self.jobs.setText(f"下载任务 {len(self.queue)}" if self.queue else "")
         self.cancel_all.setVisible(bool(self.queue))
 
@@ -389,6 +431,7 @@ class HistoryDialog(QDialog):
         self.draw()
 
     def reject(self):
+        self.auto_query.stop()
         if self.player:
             self.player.close()
         if self.request:

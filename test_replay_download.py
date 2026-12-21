@@ -39,6 +39,62 @@ class DownloadTest(TestCase):
         self.assertIn("连接超时",log)
         self.assertNotIn("secret",log)
 
+    def test_no_retry_when_missing(self):
+        with patch.object(self.cancel,"wait",return_value=False) as wait, \
+                patch.object(rd,"mux") as mux:
+            def missing():
+                raise rd.ReplayError(rd.MISSING)
+            with self.assertRaisesRegex(rd.ReplayError,rd.MISSING):
+                rd.transfer(missing,"00:10",self.path,"ffmpeg",self.cancel,lambda _:None)
+            wait.assert_not_called()
+            mux.assert_not_called()
+
+    def test_deleted_before_cache_or_migration(self):
+        data = self.path.parent/"Data"
+        data.mkdir()
+        (data/"Logs").touch()
+        def deleted():
+            raise rd.ReplayError(rd.MISSING)
+        with patch.object(rd.storage,"data",data),patch.object(rd.storage,"cache") as cache:
+            with self.assertRaisesRegex(rd.ReplayError,rd.MISSING):
+                rd.transfer(deleted,"00:10",self.path,"ffmpeg",self.cancel,lambda _:None,live_id="42")
+            cache.assert_not_called()
+        self.assertFalse((data/"Cache").exists())
+        self.assertFalse(list(self.path.parent.glob("*.part.mp4")))
+
+    def test_first_download_without_cache(self):
+        data = self.path.parent/"Data"
+        data.mkdir()
+        def mux(*args):
+            self.assertTrue((data/"Cache"/"42.parts").is_dir())
+            args[4].write_bytes(b"merged")
+        with patch.object(rd.storage,"data",data),patch.object(rd,"manifest",return_value=self.plan), \
+                patch.object(rd,"fetch",return_value=b"G"*188),patch.object(rd,"mux",side_effect=mux):
+            rd.transfer(lambda:"https://example.org/list.m3u8","00:10",self.path,
+                        "ffmpeg",self.cancel,lambda _:None,live_id="42")
+        self.assertEqual(self.path.read_bytes(),b"merged")
+        self.assertFalse((data/"Cache"/"42.parts").exists())
+
+    def test_bad_cache_path_is_local_error(self):
+        data = self.path.parent/"Data"
+        data.mkdir()
+        (data/"Cache").touch()
+        with patch.object(rd.storage,"data",data),patch.object(self.cancel,"wait") as wait:
+            with self.assertRaisesRegex(RuntimeError,"本地文件操作失败") as error:
+                rd.transfer(lambda:"https://example.org/video.mp4","00:10",self.path,
+                            "ffmpeg",self.cancel,lambda _:None,live_id="42")
+            wait.assert_not_called()
+        self.assertNotIn(str(data),str(error.exception))
+
+    def test_timeout_retries_and_is_not_deleted(self):
+        def disconnected():
+            raise RuntimeError("接口连接失败") from TimeoutError()
+        with patch.object(self.cancel,"wait",return_value=False) as wait:
+            with self.assertRaisesRegex(rd.ReplayError,rd.NETWORK):
+                rd.transfer(disconnected,"00:10",self.path,"ffmpeg",self.cancel,lambda _:None)
+            self.assertEqual(wait.call_count,5)
+        self.assertNotEqual(rd.replay_problem(rd.HTTPError("url",404,"",{},None)),rd.MISSING)
+
     def test_cancel_before_merge(self):
         def stop(*args):
             self.cancel.set()

@@ -17,6 +17,29 @@ from core import StreamCandidate
 
 
 class PocketTest(unittest.TestCase):
+    def test_replay_source_states(self):
+        for data,message in [
+            ({"review":True,"playStreams":[]},replays.MISSING),
+            ({"reviewUrl":""},replays.MISSING),
+            ({"review":False,"playStreams":[]},replays.PENDING),
+            ({"reviewUrl":"https://example.org/unknown"},replays.UNKNOWN),
+            ({},replays.UNKNOWN),
+            ({"playStreams":[None]},replays.UNKNOWN),
+        ]:
+            with self.subTest(data=data),patch.object(pocket,"api",return_value=data):
+                with self.assertRaisesRegex(replays.ReplayError,message):
+                    replays.replay_url(self.show)
+        url = "https://example.org/video.mp4?token=abc"
+        with patch.object(pocket,"api",return_value={"review":True,"playStreams":[{"streamPath":url}]}):
+            self.assertEqual(replays.replay_url(self.show),url)
+
+    def test_replay_api_errors(self):
+        for msg,expected in [("该直播已被删除",replays.MISSING),("回放地址已过期",replays.EXPIRED),
+                             ("服务器未知错误",replays.UNKNOWN)]:
+            with patch.object(pocket,"api",side_effect=RuntimeError(msg)):
+                with self.assertRaisesRegex(replays.ReplayError,expected):
+                    replays.replay_url(self.show)
+
     def test_replay_progress(self):
         from replays import progress_text
         self.assertEqual(progress_text("01:00:00",1800000000,1048576),"50% · 1.0 MB")
@@ -175,6 +198,51 @@ class PocketTest(unittest.TestCase):
         self.assertEqual([r.live for r in found],["1","2"])
         self.assertEqual(found[0].kind,"电台")
         self.assertEqual(cursor,0)
+
+    def test_range_beyond_twenty_pages(self):
+        def page(i,day):
+            row = dict(liveId=i,userInfo=dict(userId="1"),ctime=day*86400000)
+            return dict(liveList=[row],next=i)
+        pages = [page(i,30) for i in range(1,21)]
+        pages += [page(21,3),page(22,2),page(23,2),page(24,1)]
+        cancel = threading.Event()
+        with patch("pocket.api",side_effect=pages) as api,patch.object(cancel,"wait",return_value=False):
+            rows,cursor = replays.history("1",0,date(1970,1,3),date(1970,1,4),cancel,lambda *_:None)
+        self.assertEqual(api.call_count,24)
+        self.assertEqual([r.live for r in rows],["21","22","23"])
+        self.assertEqual(cursor,0)
+
+    def test_all_dates_one_page_and_date_cancel(self):
+        cancel = threading.Event()
+        page = dict(liveList=[],next=42)
+        with patch("pocket.api",return_value=page) as api:
+            self.assertEqual(replays.history("1",0,None,None,cancel,lambda *_:None),([],42))
+            api.assert_called_once()
+            day = date.today()
+            self.assertEqual(replays.history("1",0,day,day,cancel,lambda *_:cancel.set()),([],0))
+            self.assertEqual(api.call_count,2)
+
+    def test_date_changes_auto_query_once(self):
+        from PySide6.QtTest import QTest
+        h = self.w.history
+        h.member = "1"
+        h.auto_query.setInterval(20)
+        with patch.object(h,"load") as load:
+            h.period.setCurrentIndex(2)
+            h.first.setDate(h.first.date().addDays(-5))
+            h.last.setDate(h.last.date().addDays(-1))
+            QTest.qWait(100)
+            load.assert_called_once_with(0)
+            h.period.setCurrentIndex(1)
+            h.period.setCurrentIndex(0)
+            self.assertFalse(h.auto_query.isActive())
+            h.period.setCurrentIndex(1)
+            h.reject()
+            self.assertFalse(h.auto_query.isActive())
+        h.request = threading.Event()
+        h.receive("history",(h.request,([],0),""))
+        self.assertEqual(h.info.text(),"所选日期内暂无公开回放")
+        self.assertTrue(h.more.isHidden())
 
     def test_history_isolated(self):
         h = self.w.history
